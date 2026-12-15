@@ -227,12 +227,14 @@ async def webhook(request: Request):
 
 @router.get("/api/telegram/set-webhook")
 async def set_webhook(request: Request, secret: str = ""):
-    if not SECRET or secret != SECRET:
+    if SECRET and secret != SECRET:
         raise HTTPException(403, "Sai secret")
     url = f"{base_url(request)}/api/telegram/webhook"
     async with httpx.AsyncClient(timeout=10) as c:
-        r1 = await c.post(f"{TG_API}/setWebhook", json={
-            "url": url, "secret_token": SECRET, "allowed_updates": ["message"], "drop_pending_updates": True})
+        payload = {"url": url, "allowed_updates": ["message"], "drop_pending_updates": True}
+        if SECRET:
+            payload["secret_token"] = SECRET
+        r1 = await c.post(f"{TG_API}/setWebhook", json=payload)
         await c.post(f"{TG_API}/setMyCommands", json={"commands": [
             {"command": "start", "description": "Bắt đầu trò chơi"},
             {"command": "pause", "description": "Tạm dừng"},
