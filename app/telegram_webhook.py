@@ -30,6 +30,7 @@ SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 REDIS_URL = (os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL") or "").strip().rstrip("/")
 REDIS_TOKEN = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or os.getenv("KV_REST_API_TOKEN") or "").strip()
+REDIS_TCP_URL = (os.getenv("QUIZZ_REDIS_URL") or os.getenv("REDIS_URL") or "").strip()
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 gen = QuestionGenerator()
@@ -37,8 +38,18 @@ gen = QuestionGenerator()
 
 # ----------------------------- Redis -----------------------------
 async def redis(*cmd):
+    if REDIS_TCP_URL:
+        import redis.asyncio as aioredis
+        client = aioredis.from_url(REDIS_TCP_URL, decode_responses=True)
+        try:
+            res = await client.execute_command(*[str(x) for x in cmd])
+        finally:
+            await client.aclose()
+        if isinstance(res, dict):  # HGETALL -> list phẳng giống REST
+            res = [x for kv in res.items() for x in kv]
+        return res
     if not REDIS_URL:
-        raise RuntimeError("Thiếu UPSTASH_REDIS_REST_URL / KV_REST_API_URL")
+        raise RuntimeError("Thiếu QUIZZ_REDIS_URL / UPSTASH_REDIS_REST_URL / KV_REST_API_URL")
     async with httpx.AsyncClient(timeout=10) as c:
         r = await c.post(REDIS_URL, json=[str(x) for x in cmd],
                          headers={"Authorization": f"Bearer {REDIS_TOKEN}"})
