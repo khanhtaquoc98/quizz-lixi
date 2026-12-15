@@ -1,0 +1,243 @@
+"""
+Telegram IQ bot - chế độ WEBHOOK (chạy trên Vercel).
+State + bảng điểm lưu ở Upstash Redis (REST API).
+
+Endpoints:
+  POST /api/telegram/webhook        <- Telegram gọi vào
+  POST /api/telegram/tick           <- tự gọi nội bộ để chạy 1 vòng câu hỏi (đếm giờ 60s)
+  GET  /api/telegram/set-webhook?secret=...  <- đăng ký webhook với Telegram (gọi 1 lần)
+"""
+import asyncio
+import html
+import json
+import os
+import time
+import uuid
+from typing import Any, Dict, Optional
+
+import httpx
+from fastapi import APIRouter, Request, HTTPException
+
+from telegram_iq_bot import (
+    normalize, display_name, QuestionGenerator,
+    ROUND_SECONDS, GRACE_AFTER_CORRECT, NEXT_QUESTION_DELAY,
+)
+
+router = APIRouter()
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+REDIS_URL = (os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL") or "").strip().rstrip("/")
+REDIS_TOKEN = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or os.getenv("KV_REST_API_TOKEN") or "").strip()
+TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+gen = QuestionGenerator()
+
+
+# ----------------------------- Redis -----------------------------
+async def redis(*cmd):
+    if not REDIS_URL:
+        raise RuntimeError("Thiếu UPSTASH_REDIS_REST_URL / KV_REST_API_URL")
+    async with httpx.AsyncClient(timeout=10) as c:
+        r = await c.post(REDIS_URL, json=[str(x) for x in cmd],
+                         headers={"Authorization": f"Bearer {REDIS_TOKEN}"})
+        return r.json().get("result")
+
+
+async def get_state(chat_id) -> Dict[str, Any]:
+    raw = await redis("GET", f"iq:{chat_id}:state")
+    return json.loads(raw) if raw else {"running": False, "history": []}
+
+
+async def set_state(chat_id, state):
+    await redis("SET", f"iq:{chat_id}:state", json.dumps(state, ensure_ascii=False))
+
+
+async def scoreboard(chat_id, title="🏆 <b>BẢNG ĐIỂM</b>") -> str:
+    scores = await redis("HGETALL", f"iq:{chat_id}:scores") or []
+    names = await redis("HGETALL", f"iq:{chat_id}:names") or []
+    s = dict(zip(scores[::2], scores[1::2]))
+    n = dict(zip(names[::2], names[1::2]))
+    if not s:
+        return f"{title}\n(chưa có ai ghi điểm)"
+    rows = sorted(s.items(), key=lambda x: -int(x[1]))
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [f"{medals[i] if i < 3 else f'{i + 1}.'} {html.escape(n.get(uid, uid))}: <b>{sc}</b>"
+             for i, (uid, sc) in enumerate(rows)]
+    return title + "\n" + "\n".join(lines)
+
+
+async def clear_scores(chat_id):
+    await redis("DEL", f"iq:{chat_id}:scores", f"iq:{chat_id}:names")
+
+
+# ----------------------------- Telegram -----------------------------
+async def send(chat_id, text, thread_id=None):
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if thread_id:
+        payload["message_thread_id"] = thread_id
+    async with httpx.AsyncClient(timeout=10) as c:
+        await c.post(f"{TG_API}/sendMessage", json=payload)
+
+
+def base_url(request: Request) -> str:
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    return f"https://{host}"
+
+
+async def fire_tick(base: str, chat_id, loop_id):
+    """Gọi /tick không chờ kết quả (vòng chơi chạy trong function riêng)."""
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as c:
+            await c.post(f"{base}/api/telegram/tick",
+                         json={"chat_id": chat_id, "loop_id": loop_id},
+                         headers={"X-Secret": SECRET})
+    except httpx.TimeoutException:
+        pass
+
+
+# ----------------------------- Vòng chơi -----------------------------
+@router.post("/api/telegram/tick")
+async def tick(request: Request):
+    if SECRET and request.headers.get("X-Secret") != SECRET:
+        raise HTTPException(403)
+    body = await request.json()
+    chat_id, loop_id = body["chat_id"], body["loop_id"]
+
+    st = await get_state(chat_id)
+    if not st.get("running") or st.get("loop_id") != loop_id:
+        return {"ok": True, "skip": True}
+    thread_id = st.get("thread_id")
+
+    q = await gen.generate(st.get("history", []))
+    round_id = uuid.uuid4().hex[:8]
+    st = await get_state(chat_id)
+    if not st.get("running") or st.get("loop_id") != loop_id:
+        return {"ok": True, "skip": True}
+    st["history"] = (st.get("history", []) + [q["question"]])[-50:]
+    st["count"] = st.get("count", 0) + 1
+    st["round"] = {"id": round_id, "accepted": sorted({normalize(a) for a in q["answers"]})}
+    await set_state(chat_id, st)
+    ans_key, cor_key = f"iq:{chat_id}:r:{round_id}:answered", f"iq:{chat_id}:r:{round_id}:correct"
+
+    await send(chat_id, f"🧠 <b>CÂU HỎI IQ #{st['count']}</b>\n\n{html.escape(q['question'])}\n\n"
+                        f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>!", thread_id)
+
+    deadline = time.time() + ROUND_SECONDS
+    first_correct_at = None
+    stopped = False
+    while time.time() < deadline:
+        await asyncio.sleep(1.5)
+        cur = await get_state(chat_id)
+        if not cur.get("running") or cur.get("loop_id") != loop_id:
+            stopped = True
+            break
+        if first_correct_at is None and int(await redis("LLEN", cor_key) or 0) > 0:
+            first_correct_at = time.time()
+        if first_correct_at and time.time() - first_correct_at >= GRACE_AFTER_CORRECT:
+            break
+
+    # đóng vòng
+    cur = await get_state(chat_id)
+    cur.pop("round", None)
+    await set_state(chat_id, cur)
+    correct = await redis("LRANGE", cor_key, 0, -1) or []
+    await redis("DEL", ans_key, cor_key)
+    if stopped and not correct:
+        return {"ok": True}
+
+    ans, expl = html.escape(q["answers"][0]), html.escape(q.get("explanation", ""))
+    if correct:
+        names = "\n".join(f"✅ {html.escape(n)} (+1)" for n in correct)
+        msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n" + await scoreboard(chat_id)
+    else:
+        msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
+    await send(chat_id, msg, thread_id)
+
+    if not stopped:
+        await asyncio.sleep(NEXT_QUESTION_DELAY)
+        cur = await get_state(chat_id)
+        if cur.get("running") and cur.get("loop_id") == loop_id:
+            await fire_tick(base_url(request), chat_id, loop_id)
+    return {"ok": True}
+
+
+# ----------------------------- Webhook -----------------------------
+@router.post("/api/telegram/webhook")
+async def webhook(request: Request):
+    if SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != SECRET:
+        raise HTTPException(403)
+    upd = await request.json()
+    msg = upd.get("message") or {}
+    text = (msg.get("text") or "").strip()
+    user = msg.get("from") or {}
+    if not text or user.get("is_bot"):
+        return {"ok": True}
+    chat_id = msg["chat"]["id"]
+    thread_id = msg.get("message_thread_id") if msg.get("is_topic_message") else None
+
+    if text.startswith("/"):
+        cmd = text.split()[0].split("@")[0].lower()
+        st = await get_state(chat_id)
+        if cmd == "/start":
+            if st.get("running"):
+                await send(chat_id, "🎮 Trò chơi đang chạy rồi!", thread_id)
+                return {"ok": True}
+            st.update(running=True, loop_id=uuid.uuid4().hex, thread_id=thread_id)
+            await set_state(chat_id, st)
+            await send(chat_id, "🚀 <b>BẮT ĐẦU ĐỐ VUI IQ!</b>\nGõ đáp án trực tiếp vào chat "
+                                "(không phân biệt hoa/thường, có dấu/không dấu).", thread_id)
+            await fire_tick(base_url(request), chat_id, st["loop_id"])
+        elif cmd == "/pause":
+            st.update(running=False, loop_id=None)
+            await set_state(chat_id, st)
+            await send(chat_id, "⏸ <b>Đã tạm dừng.</b> Bấm /start để chơi tiếp.\n\n" + await scoreboard(chat_id), thread_id)
+        elif cmd == "/reset":
+            await clear_scores(chat_id)
+            await send(chat_id, "🔄 <b>Đã reset bảng điểm.</b>", thread_id)
+        elif cmd == "/end":
+            await set_state(chat_id, {"running": False, "history": []})
+            board = await scoreboard(chat_id, "🏁 <b>KẾT THÚC TRÒ CHƠI - BẢNG ĐIỂM CUỐI</b>")
+            await clear_scores(chat_id)
+            await send(chat_id, board + "\n\n🧹 Dữ liệu bảng điểm đã được xoá.", thread_id)
+        elif cmd == "/score":
+            await send(chat_id, await scoreboard(chat_id), thread_id)
+        return {"ok": True}
+
+    # ---- trả lời ----
+    st = await get_state(chat_id)
+    rnd = st.get("round")
+    if not st.get("running") or not rnd:
+        return {"ok": True}
+    uid = str(user["id"])
+    if not await redis("SADD", f"iq:{chat_id}:r:{rnd['id']}:answered", uid):
+        return {"ok": True}  # đã trả lời rồi -> mỗi người 1 lần
+    await redis("EXPIRE", f"iq:{chat_id}:r:{rnd['id']}:answered", 600)
+    if normalize(text) in rnd["accepted"]:
+        name = display_name(user)
+        await redis("RPUSH", f"iq:{chat_id}:r:{rnd['id']}:correct", name)
+        await redis("EXPIRE", f"iq:{chat_id}:r:{rnd['id']}:correct", 600)
+        await redis("HINCRBY", f"iq:{chat_id}:scores", uid, 1)
+        await redis("HSET", f"iq:{chat_id}:names", uid, name)
+    return {"ok": True}
+
+
+@router.get("/api/telegram/set-webhook")
+async def set_webhook(request: Request, secret: str = ""):
+    if not SECRET or secret != SECRET:
+        raise HTTPException(403, "Sai secret")
+    url = f"{base_url(request)}/api/telegram/webhook"
+    async with httpx.AsyncClient(timeout=10) as c:
+        r1 = await c.post(f"{TG_API}/setWebhook", json={
+            "url": url, "secret_token": SECRET, "allowed_updates": ["message"], "drop_pending_updates": True})
+        await c.post(f"{TG_API}/setMyCommands", json={"commands": [
+            {"command": "start", "description": "Bắt đầu trò chơi"},
+            {"command": "pause", "description": "Tạm dừng"},
+            {"command": "reset", "description": "Reset bảng điểm"},
+            {"command": "end", "description": "Kết thúc & show bảng điểm"},
+            {"command": "score", "description": "Xem bảng điểm"},
+        ]})
+    return {"webhook_url": url, "telegram": r1.json()}

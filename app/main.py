@@ -23,6 +23,9 @@ app = FastAPI(
     version="2.0.0"
 )
 
+from app.telegram_webhook import router as telegram_router
+app.include_router(telegram_router)
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     err_trace = traceback.format_exc()
