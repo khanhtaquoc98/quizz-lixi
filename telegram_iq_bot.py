@@ -144,6 +144,8 @@ Trả về JSON đúng dạng:
 class ChatGame:
     def __init__(self, chat_id: int):
         self.chat_id = chat_id
+        self.chat_type = "group"
+        self.expected_players = 0
         self.running = False
         self.task: Optional[asyncio.Task] = None
         self.question: Optional[Dict[str, Any]] = None
@@ -151,6 +153,7 @@ class ChatGame:
         self.answered: set = set()       # user đã trả lời câu hiện tại (1 lần / người)
         self.correct: List[str] = []     # tên người đúng câu hiện tại
         self.first_correct = asyncio.Event()
+        self.all_answered = asyncio.Event()
         self.history: List[str] = []
 
 
@@ -169,6 +172,18 @@ class IQBot:
             await self.http.post(f"{API}/sendMessage", json=payload)
         except Exception as e:
             log.error("sendMessage lỗi: %s", e)
+
+    async def get_expected_players(self, chat_id: int, chat_type: str) -> int:
+        if chat_type == "private":
+            return 1
+        try:
+            r = await self.http.get(f"{API}/getChatMemberCount", params={"chat_id": chat_id})
+            data = r.json()
+            if data.get("ok") and isinstance(data.get("result"), int):
+                return max(1, data["result"] - 1)
+        except Exception:
+            pass
+        return 0
 
     def game(self, chat_id: int) -> ChatGame:
         if chat_id not in self.games:
@@ -192,10 +207,12 @@ class IQBot:
                 q = await self.gen.generate(g.history)
                 if not g.running:
                     break
+                g.expected_players = await self.get_expected_players(g.chat_id, g.chat_type)
                 g.question = q
                 g.accepted = {normalize(a) for a in q["answers"]}
                 g.answered, g.correct = set(), []
                 g.first_correct = asyncio.Event()
+                g.all_answered = asyncio.Event()
                 g.history.append(q["question"])
                 await self.send(g.chat_id,
                                 f"🧠 <b>CÂU HỎI IQ #{len(g.history)}</b>\n\n{html.escape(q['question'])}\n\n"
@@ -203,14 +220,20 @@ class IQBot:
 
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + ROUND_SECONDS
+                t_first = asyncio.create_task(g.first_correct.wait())
+                t_all = asyncio.create_task(g.all_answered.wait())
                 try:
-                    await asyncio.wait_for(g.first_correct.wait(), timeout=ROUND_SECONDS)
-                    # có người đúng -> cho thêm thời gian ân hạn để người khác cùng trả lời
-                    await asyncio.sleep(max(0, min(GRACE_AFTER_CORRECT, deadline - loop.time())))
-                except asyncio.TimeoutError:
-                    pass
+                    done, _ = await asyncio.wait({t_first, t_all}, timeout=ROUND_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+                    if t_first in done and not g.all_answered.is_set():
+                        # có người đúng và vẫn còn người chưa trả lời -> chờ thêm thời gian ân hạn hoặc đến khi tất cả trả lời
+                        grace = max(0, min(GRACE_AFTER_CORRECT, deadline - loop.time()))
+                        if grace > 0:
+                            await asyncio.wait({t_all}, timeout=grace)
+                finally:
+                    t_first.cancel()
+                    t_all.cancel()
 
-                q, correct = g.question, list(g.correct)
+                q, correct, everyone_done = g.question, list(g.correct), g.all_answered.is_set()
                 g.question = None
                 if not g.running and not correct:
                     break
@@ -220,6 +243,9 @@ class IQBot:
                     names = "\n".join(f"✅ {html.escape(n)} (+1)" for n in correct)
                     msg = (f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n"
                            + self.scoreboard(g.chat_id))
+                elif everyone_done:
+                    reason = "Chưa chính xác!" if g.chat_type == "private" else "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
+                    msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
                 else:
                     msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
                 await self.send(g.chat_id, msg, thread_id)
@@ -244,9 +270,11 @@ class IQBot:
         user = msg.get("from") or {}
         if not text or user.get("is_bot"):
             return
-        chat_id = msg["chat"]["id"]
+        chat = msg["chat"]
+        chat_id = chat["id"]
         thread_id = msg.get("message_thread_id") if msg.get("is_topic_message") else None
         g = self.game(chat_id)
+        g.chat_type = chat.get("type", "group")
 
         if text.startswith("/"):
             cmd = text.split()[0].split("@")[0].lower()
@@ -291,6 +319,8 @@ class IQBot:
             entry["name"], entry["score"] = name, entry["score"] + 1
             save_scores(self.scores)
             g.first_correct.set()
+        if g.expected_players > 0 and len(g.answered) >= g.expected_players:
+            g.all_answered.set()
 
     async def poll(self):
         if not BOT_TOKEN:

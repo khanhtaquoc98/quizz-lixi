@@ -92,6 +92,21 @@ async def send(chat_id, text, thread_id=None):
         await c.post(f"{TG_API}/sendMessage", json=payload)
 
 
+async def get_expected_players(chat_id: int, chat_type: str) -> int:
+    """Lấy số lượng người chơi tối đa (chat riêng = 1, group = tổng thành viên trừ bot hiện tại)."""
+    if chat_type == "private":
+        return 1
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.get(f"{TG_API}/getChatMemberCount", params={"chat_id": chat_id})
+            data = r.json()
+            if data.get("ok") and isinstance(data.get("result"), int):
+                return max(1, data["result"] - 1)  # trừ chính con bot này ra
+    except Exception:
+        pass
+    return 0
+
+
 def base_url(request: Request) -> str:
     if PUBLIC_BASE_URL:
         return PUBLIC_BASE_URL
@@ -122,6 +137,8 @@ async def tick(request: Request):
     if not st.get("running") or st.get("loop_id") != loop_id:
         return {"ok": True, "skip": True}
     thread_id = st.get("thread_id")
+    chat_type = st.get("chat_type", "group")
+    expected_players = await get_expected_players(chat_id, chat_type)
 
     q = await gen.generate(st.get("history", []))
     round_id = uuid.uuid4().hex[:8]
@@ -140,11 +157,16 @@ async def tick(request: Request):
     deadline = time.time() + ROUND_SECONDS
     first_correct_at = None
     stopped = False
+    all_answered = False
     while time.time() < deadline:
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(1.0)
         cur = await get_state(chat_id)
         if not cur.get("running") or cur.get("loop_id") != loop_id:
             stopped = True
+            break
+        answered_count = int(await redis("SCARD", ans_key) or 0)
+        if expected_players > 0 and answered_count >= expected_players:
+            all_answered = True
             break
         if first_correct_at is None and int(await redis("LLEN", cor_key) or 0) > 0:
             first_correct_at = time.time()
@@ -164,6 +186,9 @@ async def tick(request: Request):
     if correct:
         names = "\n".join(f"✅ {html.escape(n)} (+1)" for n in correct)
         msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n" + await scoreboard(chat_id)
+    elif all_answered:
+        reason = "Chưa chính xác!" if chat_type == "private" else "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
+        msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
     else:
         msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
     await send(chat_id, msg, thread_id)
@@ -187,7 +212,9 @@ async def webhook(request: Request):
     user = msg.get("from") or {}
     if not text or user.get("is_bot"):
         return {"ok": True}
-    chat_id = msg["chat"]["id"]
+    chat = msg["chat"]
+    chat_id = chat["id"]
+    chat_type = chat.get("type", "group")
     thread_id = msg.get("message_thread_id") if msg.get("is_topic_message") else None
 
     if text.startswith("/"):
@@ -197,7 +224,7 @@ async def webhook(request: Request):
             if st.get("running"):
                 await send(chat_id, "🎮 Trò chơi đang chạy rồi!", thread_id)
                 return {"ok": True}
-            st.update(running=True, loop_id=uuid.uuid4().hex, thread_id=thread_id)
+            st.update(running=True, loop_id=uuid.uuid4().hex, thread_id=thread_id, chat_type=chat_type)
             await set_state(chat_id, st)
             await send(chat_id, "🚀 <b>BẮT ĐẦU ĐỐ VUI IQ!</b>\nGõ đáp án trực tiếp vào chat "
                                 "(không phân biệt hoa/thường, có dấu/không dấu).", thread_id)
