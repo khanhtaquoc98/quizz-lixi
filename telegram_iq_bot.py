@@ -160,6 +160,7 @@ class ChatGame:
         self.chat_id = chat_id
         self.chat_type = "group"
         self.expected_players = 0
+        self.max_answers = 0
         self.running = False
         self.task: Optional[asyncio.Task] = None
         self.question: Optional[Dict[str, Any]] = None
@@ -222,16 +223,18 @@ class IQBot:
                 q = await self.gen.generate(g.history)
                 if not g.running:
                     break
-                g.expected_players = await self.get_expected_players(g.chat_id, g.chat_type)
+                auto_players = await self.get_expected_players(g.chat_id, g.chat_type)
+                g.expected_players = g.max_answers if g.max_answers > 0 else auto_players
                 g.question = q
                 g.accepted = {normalize(a) for a in q["answers"]}
                 g.answered, g.correct = set(), []
                 g.first_correct = asyncio.Event()
                 g.all_answered = asyncio.Event()
                 g.history.append(q["question"])
+                max_note = f" • Tối đa <b>{g.max_answers}</b> lượt trả lời" if g.max_answers > 0 else ""
                 await self.send(g.chat_id,
                                 f"🧠 <b>CÂU HỎI IQ #{len(g.history)}</b>\n\n{html.escape(q['question'])}\n\n"
-                                f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>!\n"
+                                f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>{max_note}!\n"
                                 f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)", thread_id)
                 g.round_started_at = time.time()
 
@@ -261,7 +264,12 @@ class IQBot:
                     names = "\n".join(f"✅ {html.escape(n)}" for n in correct)
                     msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
                 elif everyone_done:
-                    reason = "Chưa chính xác!" if g.chat_type == "private" else "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
+                    if g.chat_type == "private":
+                        reason = "Chưa chính xác!"
+                    elif g.max_answers > 0:
+                        reason = f"Đã đủ {g.max_answers} người trả lời nhưng chưa ai đúng!"
+                    else:
+                        reason = "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
                     msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
                 else:
                     msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
@@ -319,6 +327,26 @@ class IQBot:
                 await self.send(chat_id, board + "\n\n🧹 Dữ liệu bảng điểm đã được xoá.", thread_id)
             elif cmd == "/score":
                 await self.send(chat_id, self.scoreboard(chat_id), thread_id)
+            elif cmd == "/max":
+                parts = text.split()
+                if len(parts) < 2:
+                    status = f"<b>{g.max_answers}</b> người" if g.max_answers > 0 else "<b>Tự động</b> (theo số thành viên)"
+                    await self.send(chat_id, f"⚙️ Giới hạn trả lời hiện tại: {status}\n"
+                                             f"👉 Đổi giới hạn: <code>/max 5</code> (hoặc <code>/max 0</code> để về tự động).", thread_id)
+                elif parts[1].isdigit():
+                    val = int(parts[1])
+                    g.max_answers = max(0, val)
+                    if g.question:
+                        auto_p = await self.get_expected_players(chat_id, g.chat_type)
+                        g.expected_players = g.max_answers if g.max_answers > 0 else auto_p
+                        if g.expected_players > 0 and len(g.answered) >= g.expected_players:
+                            g.all_answered.set()
+                    if g.max_answers == 0:
+                        await self.send(chat_id, "⚙️ Đã đặt lại giới hạn trả lời về <b>Tự động</b> (theo sĩ số nhóm).", thread_id)
+                    else:
+                        await self.send(chat_id, f"⚙️ Đã cài đặt: đủ <b>{g.max_answers} người trả lời</b> sẽ chốt đáp án ngay!", thread_id)
+                else:
+                    await self.send(chat_id, "⚠️ Cú pháp: <code>/max {số_người}</code> (ví dụ: <code>/max 5</code>, dùng <code>/max 0</code> để bỏ giới hạn).", thread_id)
             return
 
         # ---- trả lời ----
@@ -348,9 +376,10 @@ class IQBot:
         await self.http.post(f"{API}/setMyCommands", json={"commands": [
             {"command": "start", "description": "Bắt đầu trò chơi"},
             {"command": "pause", "description": "Tạm dừng"},
+            {"command": "max", "description": "Giới hạn số người trả lời (/max 5)"},
+            {"command": "score", "description": "Xem bảng điểm"},
             {"command": "reset", "description": "Reset bảng điểm"},
             {"command": "end", "description": "Kết thúc & show bảng điểm"},
-            {"command": "score", "description": "Xem bảng điểm"},
         ]})
         log.info("🤖 IQ bot đang chạy (model=%s)...", GROQ_MODEL)
         offset = 0

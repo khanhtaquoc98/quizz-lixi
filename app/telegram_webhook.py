@@ -138,13 +138,17 @@ async def tick(request: Request):
         return {"ok": True, "skip": True}
     thread_id = st.get("thread_id")
     chat_type = st.get("chat_type", "group")
-    expected_players = await get_expected_players(chat_id, chat_type)
+    custom_max = int(st.get("max_answers") or 0)
+    auto_players = await get_expected_players(chat_id, chat_type)
+    target_answers = custom_max if custom_max > 0 else auto_players
 
     q = await gen.generate(st.get("history", []))
     round_id = uuid.uuid4().hex[:8]
     st = await get_state(chat_id)
     if not st.get("running") or st.get("loop_id") != loop_id:
         return {"ok": True, "skip": True}
+    custom_max = int(st.get("max_answers") or 0)
+    target_answers = custom_max if custom_max > 0 else auto_players
     st["history"] = (st.get("history", []) + [q["question"]])[-50:]
     st["count"] = st.get("count", 0) + 1
     ans_key, cor_key = f"iq:{chat_id}:r:{round_id}:answered", f"iq:{chat_id}:r:{round_id}:correct"
@@ -157,8 +161,9 @@ async def tick(request: Request):
     }
     await set_state(chat_id, st)
 
+    max_note = f" • Tối đa <b>{custom_max}</b> lượt trả lời" if custom_max > 0 else ""
     await send(chat_id, f"🧠 <b>CÂU HỎI IQ #{st['count']}</b>\n\n{html.escape(q['question'])}\n\n"
-                        f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>!\n"
+                        f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>{max_note}!\n"
                         f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)", thread_id)
 
     started_at = time.time()
@@ -177,9 +182,12 @@ async def tick(request: Request):
         if not cur.get("running") or cur.get("loop_id") != loop_id:
             stopped = True
             break
+        cur_max = int(cur.get("max_answers") or 0)
+        limit = cur_max if cur_max > 0 else auto_players
         answered_count = int(await redis("SCARD", ans_key) or 0)
-        if expected_players > 0 and answered_count >= expected_players:
+        if limit > 0 and answered_count >= limit:
             all_answered = True
+            custom_max = cur_max
             break
         if first_correct_at is None and int(await redis("LLEN", cor_key) or 0) > 0:
             first_correct_at = time.time()
@@ -201,7 +209,12 @@ async def tick(request: Request):
         names = "\n".join(f"✅ {html.escape(n)}" for n in correct)
         msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
     elif all_answered:
-        reason = "Chưa chính xác!" if chat_type == "private" else "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
+        if chat_type == "private":
+            reason = "Chưa chính xác!"
+        elif custom_max > 0:
+            reason = f"Đã đủ {custom_max} người trả lời nhưng chưa ai đúng!"
+        else:
+            reason = "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
         msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
     else:
         msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
@@ -251,12 +264,35 @@ async def webhook(request: Request):
             await clear_scores(chat_id)
             await send(chat_id, "🔄 <b>Đã reset bảng điểm.</b>", thread_id)
         elif cmd == "/end":
-            await set_state(chat_id, {"running": False, "history": []})
+            max_keep = st.get("max_answers")
+            new_st = {"running": False, "history": []}
+            if max_keep:
+                new_st["max_answers"] = max_keep
+            await set_state(chat_id, new_st)
             board = await scoreboard(chat_id, "🏁 <b>KẾT THÚC TRÒ CHƠI - BẢNG ĐIỂM CUỐI</b>")
             await clear_scores(chat_id)
             await send(chat_id, board + "\n\n🧹 Dữ liệu bảng điểm đã được xoá.", thread_id)
         elif cmd == "/score":
             await send(chat_id, await scoreboard(chat_id), thread_id)
+        elif cmd == "/max":
+            parts = text.split()
+            if len(parts) < 2:
+                cur_max = int(st.get("max_answers") or 0)
+                status = f"<b>{cur_max}</b> người" if cur_max > 0 else "<b>Tự động</b> (theo số thành viên)"
+                await send(chat_id, f"⚙️ Giới hạn trả lời hiện tại: {status}\n"
+                                    f"👉 Đổi giới hạn: <code>/max 5</code> (hoặc <code>/max 0</code> để về tự động).", thread_id)
+            elif parts[1].isdigit():
+                val = int(parts[1])
+                if val <= 0:
+                    st.pop("max_answers", None)
+                    await set_state(chat_id, st)
+                    await send(chat_id, "⚙️ Đã đặt lại giới hạn trả lời về <b>Tự động</b> (theo sĩ số nhóm).", thread_id)
+                else:
+                    st["max_answers"] = val
+                    await set_state(chat_id, st)
+                    await send(chat_id, f"⚙️ Đã cài đặt: đủ <b>{val} người trả lời</b> sẽ chốt đáp án ngay!", thread_id)
+            else:
+                await send(chat_id, "⚠️ Cú pháp: <code>/max {số_người}</code> (ví dụ: <code>/max 5</code>, dùng <code>/max 0</code> để bỏ giới hạn).", thread_id)
         return {"ok": True}
 
     # ---- trả lời ----
@@ -293,8 +329,9 @@ async def set_webhook(request: Request, secret: str = ""):
         await c.post(f"{TG_API}/setMyCommands", json={"commands": [
             {"command": "start", "description": "Bắt đầu trò chơi"},
             {"command": "pause", "description": "Tạm dừng"},
+            {"command": "max", "description": "Giới hạn số người trả lời (/max 5)"},
+            {"command": "score", "description": "Xem bảng điểm"},
             {"command": "reset", "description": "Reset bảng điểm"},
             {"command": "end", "description": "Kết thúc & show bảng điểm"},
-            {"command": "score", "description": "Xem bảng điểm"},
         ]})
     return {"webhook_url": url, "telegram": r1.json()}
