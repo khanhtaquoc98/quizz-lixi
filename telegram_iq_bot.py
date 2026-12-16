@@ -103,6 +103,12 @@ def save_scores(data):
 
 
 # ----------------------------- AI -----------------------------
+DOUBT_PATTERNS = re.compile(
+    r"\b(chờ đã|khoan đã|à không|lỗi dịch|nhầm|sửa lại|wait|actually|đính chính)\b",
+    re.IGNORECASE,
+)
+
+
 class QuestionGenerator:
     def __init__(self):
         self.clients = [Groq(api_key=k) for k in GROQ_KEYS]
@@ -110,38 +116,115 @@ class QuestionGenerator:
     def _prompt(self, topic: str, history: List[str]) -> str:
         avoid = "\n".join(f"- {q}" for q in history[-30:]) or "(chưa có)"
         return f"""Tạo 1 câu hỏi IQ / đố vui bằng tiếng Việt, chủ đề: {topic}.
-YÊU CẦU:
-- Đáp án NGẮN, DUY NHẤT, CHÍNH XÁC: một con số, một tên riêng, hoặc 1-3 từ. KHÔNG trắc nghiệm.
-- Độ khó vừa phải, người lớn trả lời được trong 1 phút.
-- "answers" liệt kê mọi cách viết được chấp nhận (có dấu, không dấu, số và chữ, tên tiếng Anh nếu có).
-- KHÔNG lặp lại các câu sau:
+
+YÊU CẦU NGHIÊM NGẶT:
+1. Giải nháp từng bước trong trường "reasoning" TRƯỚC để tìm ra kết quả chắc chắn 100%, không mâu thuẫn.
+2. Đáp án cuối cùng ("answers") PHẢI khớp tuyệt đối với kết quả cuối cùng trong "reasoning" và "explanation".
+3. Đáp án NGẮN, DUY NHẤT, CHÍNH XÁC: một con số, một tên riêng, hoặc 1-3 từ. KHÔNG làm câu trắc nghiệm.
+4. "answers" liệt kê các biến thể hợp lệ của CÙNG MỘT ĐÁP ÁN ĐÚNG (ví dụ: ["Thứ Tư", "Thứ 4", "Thu 4"], hoặc ["32", "ba mươi hai"]). Phần tử đầu tiên là cách viết đẹp chuẩn nhất để hiển thị.
+5. "explanation": 1-2 câu giải thích sạch sẽ, mạch lạc, khẳng định rõ đáp án đúng. TUYỆT ĐỐI KHÔNG chứa nháp suy nghĩ kiểu "Chờ đã...", "Khoan...", "Lỗi dịch...".
+6. Độ khó vừa phải, giải được trong 60 giây. KHÔNG lặp lại các câu sau:
 {avoid}
-Trả về JSON đúng dạng:
-{{"question": "...", "answers": ["...", "..."], "explanation": "giải thích ngắn gọn 1-2 câu"}}"""
+
+Trả về JSON đúng thứ tự các trường sau:
+{{
+  "question": "...",
+  "reasoning": "nháp kiểm tra logic từng bước để chốt đáp án đúng duy nhất",
+  "explanation": "lời giải thích ngắn gọn, rõ ràng hiển thị cho người chơi (phải nhắc tới đáp án đúng)",
+  "answers": ["Đáp án chuẩn", "biến thể 2", "..."]
+}}"""
+
+    @staticmethod
+    def _is_consistent(data: Dict[str, Any]) -> bool:
+        """Kiểm tra đáp án và lời giải thích có khớp nhau và không bị lọt văn phong tự sửa lưng."""
+        explanation = str(data.get("explanation") or "").strip()
+        answers = data.get("answers") or []
+        if not explanation or not answers:
+            return False
+        if DOUBT_PATTERNS.search(explanation):
+            return False
+        norm_expl = f" {normalize(explanation)} "
+        norm_answers = [normalize(a) for a in answers if normalize(a)]
+        if not norm_answers:
+            return False
+        # Ít nhất một biến thể của đáp án phải xuất hiện trong lời giải thích
+        return any(f" {na} " in norm_expl for na in norm_answers)
+
+    def _verify_and_fix(self, client: Groq, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Dùng bước kiểm định nhanh ở temperature=0 nếu câu hỏi có dấu hiệu lệch đáp án / giải thích."""
+        check_prompt = f"""Kiểm tra và sửa lại câu hỏi đố vui sau cho ĐÚNG LOGIC 100% và ĐỒNG NHẤT giữa đáp án với lời giải thích:
+Câu hỏi: {data.get("question")}
+Đáp án hiện tại: {data.get("answers")}
+Giải thích hiện tại: {data.get("explanation")}
+
+Yêu cầu:
+- Tự giải lại câu hỏi thật kỹ.
+- Đảm bảo "answers[0]" là đáp án đúng chính xác với câu hỏi, và "explanation" giải thích sạch sẽ (1-2 câu, không có từ 'Chờ đã', 'Lỗi dịch', 'Nhầm'...), trong "explanation" có nêu rõ đáp án đúng đó.
+- "answers" chứa các cách gõ tương đương của đáp án đúng đó (chữ/số/không dấu).
+Trả về JSON: {{"question": "...", "explanation": "...", "answers": ["...", "..."]}}"""
+        try:
+            res = client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[
+                    {"role": "system", "content": "Bạn là giám khảo thẩm định đề thi toán & IQ nghiêm ngặt. Chỉ trả về JSON."},
+                    {"role": "user", "content": check_prompt},
+                ],
+                temperature=0.1,
+                response_format={"type": "json_object"},
+            )
+            raw = res.choices[0].message.content or ""
+            raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
+            m = re.search(r"\{.*\}", raw, re.S)
+            fixed = json.loads(m.group(0)) if m else None
+            if fixed and fixed.get("question") and fixed.get("answers") and fixed.get("explanation"):
+                ans_list = fixed["answers"] if isinstance(fixed["answers"], list) else [fixed["answers"]]
+                fixed["answers"] = [str(a).strip() for a in ans_list if str(a).strip()]
+                if fixed["answers"] and self._is_consistent(fixed):
+                    return fixed
+        except Exception as e:
+            log.warning("Verify Groq lỗi: %s", e)
+        return None
 
     def _call(self, prompt: str) -> Optional[Dict[str, Any]]:
         for client in self.clients:
-            try:
-                res = client.chat.completions.create(
-                    model=GROQ_MODEL,
-                    messages=[
-                        {"role": "system", "content": "Bạn là người ra đề IQ chính xác tuyệt đối. Chỉ trả về JSON."},
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.9,
-                    response_format={"type": "json_object"},
-                )
-                raw = res.choices[0].message.content or ""
-                raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
-                m = re.search(r"\{.*\}", raw, re.S)
-                data = json.loads(m.group(0)) if m else None
-                if data and data.get("question") and data.get("answers"):
-                    answers = data["answers"] if isinstance(data["answers"], list) else [data["answers"]]
-                    data["answers"] = [str(a) for a in answers if str(a).strip()]
-                    data.setdefault("explanation", "")
-                    return data
-            except Exception as e:
-                log.warning("Groq lỗi: %s", e)
+            for _attempt in range(2):
+                try:
+                    res = client.chat.completions.create(
+                        model=GROQ_MODEL,
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Bạn là chuyên gia ra đề IQ chính xác tuyệt đối. "
+                                    "Luôn tính nháp trong 'reasoning' trước rồi mới chốt 'explanation' và 'answers' khớp nhau 100%. "
+                                    "Chỉ trả về JSON hợp lệ."
+                                ),
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        temperature=0.4,
+                        response_format={"type": "json_object"},
+                    )
+                    raw = res.choices[0].message.content or ""
+                    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
+                    m = re.search(r"\{.*\}", raw, re.S)
+                    data = json.loads(m.group(0)) if m else None
+                    if data and data.get("question") and data.get("answers"):
+                        answers = data["answers"] if isinstance(data["answers"], list) else [data["answers"]]
+                        data["answers"] = [str(a).strip() for a in answers if str(a).strip()]
+                        data.setdefault("explanation", "")
+                        if not data["answers"]:
+                            continue
+                        if self._is_consistent(data):
+                            return data
+                        # Nếu lời giải thích mâu thuẫn với đáp án -> cho AI thẩm định & sửa lại ở temp=0.1
+                        log.info("Phát hiện đáp án & giải thích lệch nhau, đang tự thẩm định lại...")
+                        fixed = self._verify_and_fix(client, data)
+                        if fixed:
+                            return fixed
+                except Exception as e:
+                    log.warning("Groq lỗi: %s", e)
+                    break
         return None
 
     async def generate(self, history: List[str]) -> Dict[str, Any]:
