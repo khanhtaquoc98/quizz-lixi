@@ -239,15 +239,15 @@ class IQBot:
                     break
                 ans = html.escape(q["answers"][0])
                 expl = html.escape(q.get("explanation", ""))
+                board = self.scoreboard(g.chat_id)
                 if correct:
                     names = "\n".join(f"✅ {html.escape(n)} (+1)" for n in correct)
-                    msg = (f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n"
-                           + self.scoreboard(g.chat_id))
+                    msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
                 elif everyone_done:
                     reason = "Chưa chính xác!" if g.chat_type == "private" else "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
-                    msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
+                    msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
                 else:
-                    msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
+                    msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
                 await self.send(g.chat_id, msg, thread_id)
                 if g.running:
                     await asyncio.sleep(NEXT_QUESTION_DELAY)

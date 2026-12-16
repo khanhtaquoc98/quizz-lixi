@@ -183,14 +183,15 @@ async def tick(request: Request):
         return {"ok": True}
 
     ans, expl = html.escape(q["answers"][0]), html.escape(q.get("explanation", ""))
+    board = await scoreboard(chat_id)
     if correct:
         names = "\n".join(f"✅ {html.escape(n)} (+1)" for n in correct)
-        msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n" + await scoreboard(chat_id)
+        msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
     elif all_answered:
         reason = "Chưa chính xác!" if chat_type == "private" else "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
-        msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
+        msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
     else:
-        msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}"
+        msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
     await send(chat_id, msg, thread_id)
 
     if not stopped:
