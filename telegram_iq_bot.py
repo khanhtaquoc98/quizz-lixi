@@ -16,6 +16,7 @@ import logging
 import os
 import random
 import re
+import time
 import unicodedata
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -75,6 +76,19 @@ def display_name(user: Dict[str, Any]) -> str:
     if user.get("username"):
         name = f"{name} (@{user['username']})" if name else f"@{user['username']}"
     return name or str(user.get("id"))
+
+
+def calc_points(elapsed: float) -> int:
+    """Tính điểm theo thời gian trả lời (giây):
+    <= 10s: +4đ | 11-20s: +3đ | 21-40s: +2đ | >= 41s: +1đ
+    """
+    if elapsed <= 10:
+        return 4
+    if elapsed <= 20:
+        return 3
+    if elapsed <= 40:
+        return 2
+    return 1
 
 
 def load_scores() -> Dict[str, Dict[str, Dict[str, Any]]]:
@@ -149,9 +163,10 @@ class ChatGame:
         self.running = False
         self.task: Optional[asyncio.Task] = None
         self.question: Optional[Dict[str, Any]] = None
+        self.round_started_at: float = 0.0
         self.accepted: set = set()
         self.answered: set = set()       # user đã trả lời câu hiện tại (1 lần / người)
-        self.correct: List[str] = []     # tên người đúng câu hiện tại
+        self.correct: List[str] = []     # danh sách hiển thị người đúng kèm điểm & giây
         self.first_correct = asyncio.Event()
         self.all_answered = asyncio.Event()
         self.history: List[str] = []
@@ -216,7 +231,9 @@ class IQBot:
                 g.history.append(q["question"])
                 await self.send(g.chat_id,
                                 f"🧠 <b>CÂU HỎI IQ #{len(g.history)}</b>\n\n{html.escape(q['question'])}\n\n"
-                                f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>!", thread_id)
+                                f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>!\n"
+                                f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)", thread_id)
+                g.round_started_at = time.time()
 
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + ROUND_SECONDS
@@ -241,7 +258,7 @@ class IQBot:
                 expl = html.escape(q.get("explanation", ""))
                 board = self.scoreboard(g.chat_id)
                 if correct:
-                    names = "\n".join(f"✅ {html.escape(n)} (+1)" for n in correct)
+                    names = "\n".join(f"✅ {html.escape(n)}" for n in correct)
                     msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
                 elif everyone_done:
                     reason = "Chưa chính xác!" if g.chat_type == "private" else "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
@@ -312,11 +329,13 @@ class IQBot:
             return  # mỗi người chỉ 1 lần
         g.answered.add(uid)
         if normalize(text) in g.accepted:
+            elapsed = max(0.0, time.time() - (g.round_started_at or time.time()))
+            pts = calc_points(elapsed)
             name = display_name(user)
-            g.correct.append(name)
+            g.correct.append(f"{name} (+{pts}đ - {int(round(elapsed))}s)")
             board = self.scores.setdefault(str(chat_id), {})
             entry = board.setdefault(uid, {"name": name, "score": 0})
-            entry["name"], entry["score"] = name, entry["score"] + 1
+            entry["name"], entry["score"] = name, entry["score"] + pts
             save_scores(self.scores)
             g.first_correct.set()
         if g.expected_players > 0 and len(g.answered) >= g.expected_players:

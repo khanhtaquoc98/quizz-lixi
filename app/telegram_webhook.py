@@ -19,7 +19,7 @@ import httpx
 from fastapi import APIRouter, Request, HTTPException
 
 from telegram_iq_bot import (
-    normalize, display_name, QuestionGenerator,
+    normalize, display_name, calc_points, QuestionGenerator,
     ROUND_SECONDS, GRACE_AFTER_CORRECT, NEXT_QUESTION_DELAY,
 )
 
@@ -147,14 +147,27 @@ async def tick(request: Request):
         return {"ok": True, "skip": True}
     st["history"] = (st.get("history", []) + [q["question"]])[-50:]
     st["count"] = st.get("count", 0) + 1
-    st["round"] = {"id": round_id, "accepted": sorted({normalize(a) for a in q["answers"]})}
-    await set_state(chat_id, st)
     ans_key, cor_key = f"iq:{chat_id}:r:{round_id}:answered", f"iq:{chat_id}:r:{round_id}:correct"
 
-    await send(chat_id, f"🧠 <b>CÂU HỎI IQ #{st['count']}</b>\n\n{html.escape(q['question'])}\n\n"
-                        f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>!", thread_id)
+    # Lưu round trước với started_at tạm để không rớt câu trả lời siêu nhanh, cập nhật lại ngay sau khi gửi tin nhắn
+    st["round"] = {
+        "id": round_id,
+        "accepted": sorted({normalize(a) for a in q["answers"]}),
+        "started_at": time.time(),
+    }
+    await set_state(chat_id, st)
 
-    deadline = time.time() + ROUND_SECONDS
+    await send(chat_id, f"🧠 <b>CÂU HỎI IQ #{st['count']}</b>\n\n{html.escape(q['question'])}\n\n"
+                        f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>!\n"
+                        f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)", thread_id)
+
+    started_at = time.time()
+    cur_st = await get_state(chat_id)
+    if cur_st.get("round") and cur_st["round"].get("id") == round_id:
+        cur_st["round"]["started_at"] = started_at
+        await set_state(chat_id, cur_st)
+
+    deadline = started_at + ROUND_SECONDS
     first_correct_at = None
     stopped = False
     all_answered = False
@@ -185,7 +198,7 @@ async def tick(request: Request):
     ans, expl = html.escape(q["answers"][0]), html.escape(q.get("explanation", ""))
     board = await scoreboard(chat_id)
     if correct:
-        names = "\n".join(f"✅ {html.escape(n)} (+1)" for n in correct)
+        names = "\n".join(f"✅ {html.escape(n)}" for n in correct)
         msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
     elif all_answered:
         reason = "Chưa chính xác!" if chat_type == "private" else "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
@@ -256,10 +269,13 @@ async def webhook(request: Request):
         return {"ok": True}  # đã trả lời rồi -> mỗi người 1 lần
     await redis("EXPIRE", f"iq:{chat_id}:r:{rnd['id']}:answered", 600)
     if normalize(text) in rnd["accepted"]:
+        started_at = float(rnd.get("started_at") or time.time())
+        elapsed = max(0.0, time.time() - started_at)
+        pts = calc_points(elapsed)
         name = display_name(user)
-        await redis("RPUSH", f"iq:{chat_id}:r:{rnd['id']}:correct", name)
+        await redis("RPUSH", f"iq:{chat_id}:r:{rnd['id']}:correct", f"{name} (+{pts}đ - {int(round(elapsed))}s)")
         await redis("EXPIRE", f"iq:{chat_id}:r:{rnd['id']}:correct", 600)
-        await redis("HINCRBY", f"iq:{chat_id}:scores", uid, 1)
+        await redis("HINCRBY", f"iq:{chat_id}:scores", uid, pts)
         await redis("HSET", f"iq:{chat_id}:names", uid, name)
     return {"ok": True}
 
