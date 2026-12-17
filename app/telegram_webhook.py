@@ -42,24 +42,49 @@ TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 gen = QuestionGenerator()
 
 
-# ----------------------------- Redis -----------------------------
+# ----------------------------- Redis (Connection Pool + HTTP Client dùng chung) -----------------------------
+_tcp_redis_clients: Dict[int, Any] = {}
+_http_clients: Dict[int, httpx.AsyncClient] = {}
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    loop_id = id(asyncio.get_running_loop())
+    client = _http_clients.get(loop_id)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=10.0)
+        _http_clients[loop_id] = client
+    return client
+
+
+def _get_tcp_redis():
+    import redis.asyncio as aioredis
+    loop_id = id(asyncio.get_running_loop())
+    client = _tcp_redis_clients.get(loop_id)
+    if client is None:
+        client = aioredis.from_url(
+            REDIS_TCP_URL,
+            decode_responses=True,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+            health_check_interval=30,
+        )
+        _tcp_redis_clients[loop_id] = client
+    return client
+
+
 async def redis(*cmd):
     if REDIS_TCP_URL:
-        import redis.asyncio as aioredis
-        client = aioredis.from_url(REDIS_TCP_URL, decode_responses=True)
-        try:
-            res = await client.execute_command(*[str(x) for x in cmd])
-        finally:
-            await client.aclose()
+        client = _get_tcp_redis()
+        res = await client.execute_command(*[str(x) for x in cmd])
         if isinstance(res, dict):  # HGETALL -> list phẳng giống REST
             res = [x for kv in res.items() for x in kv]
         return res
     if not REDIS_URL:
         raise RuntimeError("Thiếu QUIZZ_REDIS_URL / UPSTASH_REDIS_REST_URL / KV_REST_API_URL")
-    async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.post(REDIS_URL, json=[str(x) for x in cmd],
-                         headers={"Authorization": f"Bearer {REDIS_TOKEN}"})
-        return r.json().get("result")
+    c = _get_http_client()
+    r = await c.post(REDIS_URL, json=[str(x) for x in cmd],
+                     headers={"Authorization": f"Bearer {REDIS_TOKEN}"})
+    return r.json().get("result")
 
 
 async def get_state(chat_id) -> Dict[str, Any]:
@@ -101,9 +126,8 @@ async def send(
         payload["message_thread_id"] = thread_id
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.post(f"{TG_API}/sendMessage", json=payload)
-        return r.json()
+    r = await _get_http_client().post(f"{TG_API}/sendMessage", json=payload)
+    return r.json()
 
 
 async def clear_buttons(chat_id, message_id: Optional[int]):
@@ -111,11 +135,10 @@ async def clear_buttons(chat_id, message_id: Optional[int]):
     if not message_id:
         return
     try:
-        async with httpx.AsyncClient(timeout=8) as c:
-            await c.post(
-                f"{TG_API}/editMessageReplyMarkup",
-                json={"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
-            )
+        await _get_http_client().post(
+            f"{TG_API}/editMessageReplyMarkup",
+            json={"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
+        )
     except Exception:
         pass
 
@@ -137,19 +160,17 @@ async def edit_message_text(
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     try:
-        async with httpx.AsyncClient(timeout=8) as c:
-            await c.post(f"{TG_API}/editMessageText", json=payload)
+        await _get_http_client().post(f"{TG_API}/editMessageText", json=payload)
     except Exception:
         pass
 
 
 async def answer_callback(callback_id: str, text: str, alert: bool = False):
     try:
-        async with httpx.AsyncClient(timeout=8) as c:
-            await c.post(
-                f"{TG_API}/answerCallbackQuery",
-                json={"callback_query_id": callback_id, "text": text, "show_alert": alert},
-            )
+        await _get_http_client().post(
+            f"{TG_API}/answerCallbackQuery",
+            json={"callback_query_id": callback_id, "text": text, "show_alert": alert},
+        )
     except Exception:
         pass
 
@@ -432,28 +453,36 @@ async def webhook(request: Request):
         data = cb.get("data") or ""
         user = cb.get("from") or {}
         cb_msg = cb.get("message") or {}
-        if not data.startswith("iq:") or user.get("is_bot") or not cb_msg:
+        if user.get("is_bot") or not cb_msg:
+            if cb_id:
+                await answer_callback(cb_id, "")
+            return {"ok": True}
+        if not data.startswith("iq:"):
+            await answer_callback(cb_id, "")
             return {"ok": True}
         parts = data.split(":")
         if len(parts) != 3:
+            await answer_callback(cb_id, "")
             return {"ok": True}
         _, clicked_round_id, choice_key = parts
         chat = cb_msg["chat"]
         chat_id = chat["id"]
         chat_type = chat.get("type", "group")
+        uid = str(user["id"])
+        user_pick_key = f"iq:{chat_id}:r:{clicked_round_id}:pick_by_uid"
 
-        st = await get_state(chat_id)
+        # Lấy song song state và lựa chọn trước đó trong 1 lượt để phản hồi < 300ms (tắt ngay Loading...)
+        st, prev_pick = await asyncio.gather(
+            get_state(chat_id),
+            redis("HGET", user_pick_key, uid),
+        )
         rnd = st.get("round")
         if not st.get("running") or not rnd or rnd.get("id") != clicked_round_id:
-            await answer_callback(cb_id, "⌛ Câu hỏi này đã kết thúc rồi!")
+            await answer_callback(cb_id, "⌛ Câu hỏi này đã kết thúc rồi!", alert=True)
             return {"ok": True}
 
-        # Hiện hộp thoại xác nhận rõ ràng cho riêng người vừa bấm biết mình đã chọn đáp án nào
-        uid = str(user["id"])
         opts_map = {o["key"].upper(): o["text"] for o in (rnd.get("options") or [])}
         full_label = f"{choice_key}. {opts_map[choice_key]}" if choice_key in opts_map else choice_key
-        user_pick_key = f"iq:{chat_id}:r:{clicked_round_id}:pick_by_uid"
-        prev_pick = await redis("HGET", user_pick_key, uid)
         if prev_pick:
             await answer_callback(
                 cb_id,
@@ -462,9 +491,12 @@ async def webhook(request: Request):
             )
             return {"ok": True}
 
-        await redis("HSET", user_pick_key, uid, full_label)
+        # Gửi answerCallbackQuery NGAY LẬP TỨC đồng thời với ghi nhận lựa chọn
+        await asyncio.gather(
+            answer_callback(cb_id, f"✅ Bạn đã chọn: {full_label}\n⏳ Chờ công bố kết quả nhé!", alert=True),
+            redis("HSET", user_pick_key, uid, full_label),
+        )
         await redis("EXPIRE", user_pick_key, 600)
-        await answer_callback(cb_id, f"✅ Bạn đã chọn: {full_label}\n⏳ Chờ công bố kết quả nhé!", alert=True)
         await process_player_answer(chat_id, chat_type, st, rnd, user, choice_key, base_url(request))
         return {"ok": True}
 
