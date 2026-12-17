@@ -461,10 +461,14 @@ class ChatGame:
         self.task: Optional[asyncio.Task] = None
         self.round_id: str = ""
         self.question_msg_id: Optional[int] = None
+        self.base_msg_text: str = ""
         self.question: Optional[Dict[str, Any]] = None
         self.round_started_at: float = 0.0
         self.accepted: set = set()
         self.answered: set = set()       # user đã trả lời câu hiện tại (1 lần / người)
+        self.pick_by_uid: Dict[str, str] = {}
+        self.picks: List[str] = []
+        self.voted_names: List[str] = []
         self.correct: List[str] = []     # danh sách hiển thị người đúng kèm điểm & giây
         self.first_correct = asyncio.Event()
         self.all_answered = asyncio.Event()
@@ -505,6 +509,28 @@ class IQBot:
                 f"{API}/editMessageReplyMarkup",
                 json={"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
             )
+        except Exception:
+            pass
+
+    async def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: Optional[int],
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ):
+        if not message_id:
+            return
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            await self.http.post(f"{API}/editMessageText", json=payload)
         except Exception:
             pass
 
@@ -550,11 +576,20 @@ class IQBot:
         if uid in g.answered:
             return None
         g.answered.add(uid)
+        name = display_name(user)
         is_correct = normalize(raw_answer) in g.accepted
+
+        opts_map = {o["key"].upper(): o["text"] for o in ((g.question or {}).get("options") or [])}
+        choice_upper = raw_answer.strip().upper()
+        choice_label = f"{choice_upper}. {opts_map[choice_upper]}" if choice_upper in opts_map else raw_answer.strip()
+        g.pick_by_uid[uid] = choice_label
+        mark = "✅" if is_correct else "❌"
+        g.picks.append(f"{mark} {html.escape(name)}: <b>{html.escape(choice_label)}</b>")
+        g.voted_names.append(name)
+
         if is_correct:
             elapsed = max(0.0, time.time() - (g.round_started_at or time.time()))
             pts = calc_points(elapsed)
-            name = display_name(user)
             g.correct.append(f"{name} (+{pts}đ - {int(round(elapsed))}s)")
             board = self.scores.setdefault(str(g.chat_id), {})
             entry = board.setdefault(uid, {"name": name, "score": 0})
@@ -578,12 +613,14 @@ class IQBot:
                 g.question = q
                 g.accepted = {normalize(a) for a in q["answers"] if normalize(a)}
                 g.answered, g.correct = set(), []
+                g.pick_by_uid, g.picks, g.voted_names = {}, [], []
                 g.first_correct = asyncio.Event()
                 g.all_answered = asyncio.Event()
                 g.history.append(q["question"])
 
                 kb = build_mc_keyboard(g.round_id, q["options"]) if q.get("q_type") == "choice" else None
                 msg_text = format_question_message(len(g.history), q, ROUND_SECONDS, g.max_answers)
+                g.base_msg_text = msg_text
                 g.question_msg_id = await self.send(g.chat_id, msg_text, thread_id, reply_markup=kb)
                 g.round_started_at = time.time()
 
@@ -601,7 +638,9 @@ class IQBot:
                     t_first.cancel()
                     t_all.cancel()
 
-                q, correct, everyone_done, q_msg_id = g.question, list(g.correct), g.all_answered.is_set(), g.question_msg_id
+                q, correct, picks, everyone_done, q_msg_id = (
+                    g.question, list(g.correct), list(g.picks), g.all_answered.is_set(), g.question_msg_id
+                )
                 g.question = None
                 g.question_msg_id = None
                 if q and q.get("q_type") == "choice":
@@ -611,9 +650,10 @@ class IQBot:
                 ans = html.escape(q.get("answer_display") or q["answers"][0])
                 expl = html.escape(q.get("explanation", ""))
                 board = self.scoreboard(g.chat_id)
+                picks_block = ("\n\n📋 <b>Lựa chọn đã ghi nhận:</b>\n" + "\n".join(picks)) if picks else ""
                 if correct:
                     names = "\n".join(f"✅ {html.escape(n)}" for n in correct)
-                    msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
+                    msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
                 elif everyone_done:
                     if g.chat_type == "private":
                         reason = "Chưa chính xác!"
@@ -621,9 +661,9 @@ class IQBot:
                         reason = f"Đã đủ {g.max_answers} người trả lời nhưng chưa ai đúng!"
                     else:
                         reason = "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
-                    msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
+                    msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n{board}"
                 else:
-                    msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
+                    msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n{board}"
                 await self.send(g.chat_id, msg, thread_id)
                 if g.running:
                     await asyncio.sleep(NEXT_QUESTION_DELAY)
@@ -657,11 +697,22 @@ class IQBot:
         if not g.running or not g.question or g.round_id != round_id:
             await self.answer_callback(cb_id, "⌛ Câu hỏi này đã kết thúc rồi!")
             return
-        res = self._record_answer(g, user, choice_key)
-        if res is None:
-            await self.answer_callback(cb_id, "⚠️ Bạn đã chọn đáp án cho câu này rồi (mỗi người 1 lần)!", alert=True)
-        else:
-            await self.answer_callback(cb_id, f"✅ Đã ghi nhận lựa chọn: {choice_key}!")
+        uid = str(user["id"])
+        opts_map = {o["key"].upper(): o["text"] for o in ((g.question or {}).get("options") or [])}
+        full_label = f"{choice_key}. {opts_map[choice_key]}" if choice_key in opts_map else choice_key
+        if uid in g.pick_by_uid:
+            await self.answer_callback(
+                cb_id,
+                f"⚠️ Bạn đã chốt đáp án 【{g.pick_by_uid[uid]}】 cho câu này rồi (mỗi người chỉ được chọn 1 lần)!",
+                alert=True,
+            )
+            return
+        self._record_answer(g, user, choice_key)
+        await self.answer_callback(cb_id, f"✅ Bạn đã chọn: {full_label}\n⏳ Chờ công bố kết quả nhé!", alert=True)
+        if g.question and not g.all_answered.is_set() and g.voted_names:
+            voted_line = f"\n\n🗳 <b>Đã chọn ({len(g.voted_names)}):</b> " + ", ".join(html.escape(x) for x in g.voted_names)
+            kb = build_mc_keyboard(g.round_id, g.question.get("options") or [])
+            await self.edit_message_text(chat_id, g.question_msg_id, g.base_msg_text + voted_line, reply_markup=kb)
 
     async def handle(self, msg: Dict[str, Any]):
         text = (msg.get("text") or "").strip()

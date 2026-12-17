@@ -120,6 +120,29 @@ async def clear_buttons(chat_id, message_id: Optional[int]):
         pass
 
 
+async def edit_message_text(
+    chat_id,
+    message_id: Optional[int],
+    text: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+):
+    if not message_id:
+        return
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML",
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            await c.post(f"{TG_API}/editMessageText", json=payload)
+    except Exception:
+        pass
+
+
 async def answer_callback(callback_id: str, text: str, alert: bool = False):
     try:
         async with httpx.AsyncClient(timeout=8) as c:
@@ -210,16 +233,20 @@ async def finalize_round(
 
     ans_key = f"iq:{chat_id}:r:{round_id}:answered"
     cor_key = f"iq:{chat_id}:r:{round_id}:correct"
+    picks_key = f"iq:{chat_id}:r:{round_id}:picks"
+    voted_key = f"iq:{chat_id}:r:{round_id}:voted_names"
     correct = await redis("LRANGE", cor_key, 0, -1) or []
-    await redis("DEL", ans_key, cor_key)
+    picks = await redis("LRANGE", picks_key, 0, -1) or []
+    await redis("DEL", ans_key, cor_key, picks_key, voted_key)
 
     ans = html.escape(rnd.get("answer_display", ""))
     expl = html.escape(rnd.get("explanation", ""))
     board = await scoreboard(chat_id)
+    picks_block = ("\n\n📋 <b>Lựa chọn đã ghi nhận:</b>\n" + "\n".join(picks)) if picks else ""
 
     if correct:
         names = "\n".join(f"✅ {html.escape(n)}" for n in correct)
-        msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
+        msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
     elif reason_mode == "all_answered":
         if chat_type == "private":
             reason = "Chưa chính xác!"
@@ -227,9 +254,9 @@ async def finalize_round(
             reason = f"Đã đủ {custom_max} người trả lời nhưng chưa ai đúng!"
         else:
             reason = "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
-        msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
+        msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n{board}"
     else:
-        msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
+        msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n{board}"
 
     await send(chat_id, msg, thread_id)
 
@@ -257,18 +284,34 @@ async def process_player_answer(
     round_id = rnd["id"]
     ans_key = f"iq:{chat_id}:r:{round_id}:answered"
     cor_key = f"iq:{chat_id}:r:{round_id}:correct"
+    picks_key = f"iq:{chat_id}:r:{round_id}:picks"
+    voted_key = f"iq:{chat_id}:r:{round_id}:voted_names"
 
     uid = str(user["id"])
     if not await redis("SADD", ans_key, uid):
         return None
     await redis("EXPIRE", ans_key, 600)
 
+    name = display_name(user)
     is_correct = normalize(raw_answer) in rnd["accepted"]
+
+    # Format hiển thị đáp án người chơi đã chọn
+    opts_map = {o["key"].upper(): o["text"] for o in (rnd.get("options") or [])}
+    choice_upper = raw_answer.strip().upper()
+    if choice_upper in opts_map:
+        choice_label = f"{choice_upper}. {opts_map[choice_upper]}"
+    else:
+        choice_label = raw_answer.strip()
+    mark = "✅" if is_correct else "❌"
+    await redis("RPUSH", picks_key, f"{mark} {html.escape(name)}: <b>{html.escape(choice_label)}</b>")
+    await redis("EXPIRE", picks_key, 600)
+    await redis("RPUSH", voted_key, name)
+    await redis("EXPIRE", voted_key, 600)
+
     if is_correct:
         started_at = float(rnd.get("started_at") or time.time())
         elapsed = max(0.0, time.time() - started_at)
         pts = calc_points(elapsed)
-        name = display_name(user)
         await redis("RPUSH", cor_key, f"{name} (+{pts}đ - {int(round(elapsed))}s)")
         await redis("EXPIRE", cor_key, 600)
         await redis("HINCRBY", f"iq:{chat_id}:scores", uid, pts)
@@ -283,6 +326,13 @@ async def process_player_answer(
         await finalize_round(chat_id, round_id, "all_answered", base)
     elif is_correct and GRACE_AFTER_CORRECT <= 0:
         await finalize_round(chat_id, round_id, "grace", base)
+    elif rnd.get("q_type") == "choice" and rnd.get("message_id") and rnd.get("base_text"):
+        # Vòng chưa chốt -> cập nhật dòng trạng thái ai đã chọn trên tin nhắn câu hỏi (giấu đáp án để không lộ bài)
+        voted_names = await redis("LRANGE", voted_key, 0, -1) or []
+        if voted_names:
+            voted_line = f"\n\n🗳 <b>Đã chọn ({len(voted_names)}):</b> " + ", ".join(html.escape(x) for x in voted_names)
+            kb = build_mc_keyboard(round_id, rnd.get("options") or [])
+            await edit_message_text(chat_id, rnd["message_id"], rnd["base_text"] + voted_line, reply_markup=kb)
 
     return is_correct
 
@@ -324,9 +374,14 @@ async def tick(request: Request):
     ans_key, cor_key = f"iq:{chat_id}:r:{round_id}:answered", f"iq:{chat_id}:r:{round_id}:correct"
     q_type = q.get("q_type", "input")
 
+    kb = build_mc_keyboard(round_id, q["options"]) if q_type == "choice" else None
+    msg_text = format_question_message(st["count"], q, ROUND_SECONDS, custom_max)
+
     st["round"] = {
         "id": round_id,
         "q_type": q_type,
+        "options": q.get("options") or [],
+        "base_text": msg_text,
         "accepted": sorted({normalize(a) for a in q["answers"] if normalize(a)}),
         "answer_display": q.get("answer_display") or q["answers"][0],
         "explanation": q.get("explanation", ""),
@@ -335,8 +390,6 @@ async def tick(request: Request):
     }
     await set_state(chat_id, st)
 
-    kb = build_mc_keyboard(round_id, q["options"]) if q_type == "choice" else None
-    msg_text = format_question_message(st["count"], q, ROUND_SECONDS, custom_max)
     sent = await send(chat_id, msg_text, thread_id, reply_markup=kb)
     sent_msg_id = ((sent or {}).get("result") or {}).get("message_id")
 
@@ -409,14 +462,23 @@ async def webhook(request: Request):
             await answer_callback(cb_id, "⌛ Câu hỏi này đã kết thúc rồi!")
             return {"ok": True}
 
-        # Phản hồi toast ngay cho người bấm trước khi có thể chốt vòng (tránh delay UI trên app Telegram)
+        # Hiện hộp thoại xác nhận rõ ràng cho riêng người vừa bấm biết mình đã chọn đáp án nào
         uid = str(user["id"])
-        already = await redis("SISMEMBER", f"iq:{chat_id}:r:{clicked_round_id}:answered", uid)
-        if already:
-            await answer_callback(cb_id, "⚠️ Bạn đã chọn đáp án cho câu này rồi (mỗi người chỉ 1 lần)!", alert=True)
+        opts_map = {o["key"].upper(): o["text"] for o in (rnd.get("options") or [])}
+        full_label = f"{choice_key}. {opts_map[choice_key]}" if choice_key in opts_map else choice_key
+        user_pick_key = f"iq:{chat_id}:r:{clicked_round_id}:pick_by_uid"
+        prev_pick = await redis("HGET", user_pick_key, uid)
+        if prev_pick:
+            await answer_callback(
+                cb_id,
+                f"⚠️ Bạn đã chốt đáp án 【{prev_pick}】 cho câu này rồi (mỗi người chỉ được chọn 1 lần)!",
+                alert=True,
+            )
             return {"ok": True}
 
-        await answer_callback(cb_id, f"✅ Đã ghi nhận lựa chọn: {choice_key}!")
+        await redis("HSET", user_pick_key, uid, full_label)
+        await redis("EXPIRE", user_pick_key, 600)
+        await answer_callback(cb_id, f"✅ Bạn đã chọn: {full_label}\n⏳ Chờ công bố kết quả nhé!", alert=True)
         await process_player_answer(chat_id, chat_type, st, rnd, user, choice_key, base_url(request))
         return {"ok": True}
 
