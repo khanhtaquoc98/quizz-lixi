@@ -166,7 +166,7 @@ def format_question_message(count: int, q: Dict[str, Any], round_seconds: int, c
             f"🧠 <b>CÂU HỎI IQ #{count}</b> <i>(Trắc nghiệm)</i>\n\n"
             f"{html.escape(q['question'])}\n\n"
             f"{opts_lines}\n\n"
-            f"👆 <b>Bấm nút A / B / C / D bên dưới</b> (hoặc gõ A/B/C/D)\n"
+            f"👆 <b>Bấm nút A / B / C / D bên dưới để chọn</b>\n"
             f"⏱ {round_seconds} giây • Mỗi người <b>1 lần</b>{max_note}!\n"
             f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)"
         )
@@ -226,14 +226,13 @@ Trả về JSON đúng thứ tự các trường sau:
     # ---------- Multiple Choice (A/B/C/D buttons) ----------
     def _prompt_mc(self, topic: str, history: List[str]) -> str:
         avoid = "\n".join(f"- {q}" for q in history[-30:]) or "(chưa có)"
-        target_key = random.choice(["A", "B", "C", "D"])
         return f"""Tạo 1 câu hỏi IQ / đố vui TRẮC NGHIỆM 4 lựa chọn (A, B, C, D) bằng tiếng Việt, chủ đề: {topic}.
 
 YÊU CẦU NGHIÊM NGẶT:
 1. Giải nháp từng bước trong trường "reasoning" TRƯỚC để tìm ra đáp án đúng duy nhất 100%.
-2. Đặt phương án đúng vào vị trí "{target_key}", 3 phương án còn lại là nhiễu hợp lý nhưng CHẮC CHẮN SAI.
-3. Mỗi lựa chọn ngắn gọn (1 - 8 từ) để hiển thị đẹp trên nút bấm điện thoại.
-4. "explanation": 1-2 câu giải thích sạch sẽ, mạch lạc, nêu rõ nội dung phương án đúng. KHÔNG chứa từ "Chờ đã", "Khoan", "Lỗi dịch", "Nhầm".
+2. Tạo 4 phương án A, B, C, D (ngẫu nhiên vị trí đáp án đúng, mỗi lựa chọn 1 - 8 từ), 3 phương án nhiễu phải CHẮC CHẮN SAI.
+3. "explanation": 1-2 câu giải thích sạch sẽ, mạch lạc, nêu rõ nội dung phương án đúng. KHÔNG chứa từ "Chờ đã", "Khoan", "Lỗi dịch", "Nhầm".
+4. "answer_key": chữ cái (A, B, C, hoặc D) tương ứng CHÍNH XÁC với phương án đúng đã nêu trong "explanation".
 5. KHÔNG lặp lại các câu sau:
 {avoid}
 
@@ -248,7 +247,7 @@ Trả về JSON đúng thứ tự các trường sau:
     {{"key": "D", "text": "..."}}
   ],
   "explanation": "lời giải thích ngắn gọn nêu rõ nội dung đáp án đúng",
-  "answer_key": "{target_key}"
+  "answer_key": "A hoặc B hoặc C hoặc D"
 }}"""
 
     @staticmethod
@@ -390,18 +389,31 @@ Trả về JSON: {{"question": "...", "explanation": "...", "answers": ["...", "
                     if not expl or DOUBT_PATTERNS.search(expl):
                         continue
                     correct_opt = next((o for o in opts if o["key"] == ans_key), opts[0])
-                    # Kiểm tra lời giải thích không khẳng định một đáp án khác mâu thuẫn
+                    # Bắt buộc nội dung chữ của phương án đúng phải xuất hiện trong lời giải thích (tránh lệch chữ cái A/B/C/D)
                     norm_expl = f" {normalize(expl)} "
                     norm_text = normalize(correct_opt["text"])
-                    if norm_text and f" {norm_text} " not in norm_expl and f" {ans_key.lower()} " not in norm_expl:
-                        continue
+                    if norm_text and f" {norm_text} " not in norm_expl:
+                        # Thử tự động khớp lại nếu lời giải thích nhắc duy nhất 1 phương án trong 4 phương án
+                        matched = [o for o in opts if normalize(o["text"]) and f" {normalize(o['text'])} " in norm_expl]
+                        if len(matched) == 1:
+                            correct_opt = matched[0]
+                            ans_key = correct_opt["key"]
+                        else:
+                            continue
+                    # Xáo trộn lại thứ tự 4 đáp án A/B/C/D bằng code Python để vị trí đúng hoàn toàn ngẫu nhiên & khớp 100%
+                    correct_text = correct_opt["text"]
+                    texts = [o["text"] for o in opts]
+                    random.shuffle(texts)
+                    shuffled_opts = [{"key": keys[i], "text": texts[i]} for i in range(4)]
+                    final_opt = next(o for o in shuffled_opts if o["text"] == correct_text)
+                    final_key = final_opt["key"]
                     return {
                         "q_type": "choice",
                         "question": str(data["question"]).strip(),
-                        "options": opts,
-                        "answer_key": ans_key,
-                        "answer_display": f"{ans_key}. {correct_opt['text']}",
-                        "answers": [f"{ans_key}. {correct_opt['text']}", ans_key, correct_opt["text"]],
+                        "options": shuffled_opts,
+                        "answer_key": final_key,
+                        "answer_display": f"{final_key}. {correct_text}",
+                        "answers": [final_key],
                         "explanation": expl,
                     }
                 except Exception as e:
@@ -419,7 +431,7 @@ Trả về JSON: {{"question": "...", "explanation": "...", "answers": ["...", "
             "options": item["options"],
             "answer_key": ans_key,
             "answer_display": f"{ans_key}. {opt_text}",
-            "answers": [f"{ans_key}. {opt_text}", ans_key, opt_text],
+            "answers": [ans_key],
             "explanation": item.get("explanation", ""),
         }
 
@@ -789,8 +801,8 @@ class IQBot:
                     await self.send(chat_id, "⚠️ Cú pháp: <code>/max {số_người}</code> (ví dụ: <code>/max 5</code>, dùng <code>/max 0</code> để bỏ giới hạn).", thread_id)
             return
 
-        # ---- trả lời bằng gõ chữ ----
-        if not g.running or not g.question:
+        # ---- trả lời bằng gõ chữ (chỉ áp dụng cho câu tự nhập input, câu trắc nghiệm chỉ nhận bấm button) ----
+        if not g.running or not g.question or g.question.get("q_type") == "choice":
             return
         self._record_answer(g, user, text)
 

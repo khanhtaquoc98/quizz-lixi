@@ -576,10 +576,10 @@ async def webhook(request: Request):
                 await send(chat_id, "⚠️ Cú pháp: <code>/max {số_người}</code> (ví dụ: <code>/max 5</code>, dùng <code>/max 0</code> để bỏ giới hạn).", thread_id)
         return {"ok": True}
 
-    # ---- trả lời bằng gõ chữ ----
+    # ---- trả lời bằng gõ chữ (chỉ nhận cho câu tự nhập 'input'; câu 'choice' chỉ bấm nút để giữ bí mật lựa chọn) ----
     st = await get_state(chat_id)
     rnd = st.get("round")
-    if not st.get("running") or not rnd:
+    if not st.get("running") or not rnd or rnd.get("q_type") == "choice":
         return {"ok": True}
     await process_player_answer(chat_id, chat_type, st, rnd, user, text, base_url(request))
     return {"ok": True}
