@@ -13,7 +13,7 @@ class Settings:
     # Groq AI Keys
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
     GROQ_API_KEY_CHAT_BOT: str = os.getenv("GROQ_API_KEY_CHAT_BOT", "").strip()
-    GROQ_MODEL: str = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+    GROQ_MODEL: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
     
     # Telegram Notifications
     CRON_SECRET: str = os.getenv("CRON_SECRET", "daily_notification").strip()

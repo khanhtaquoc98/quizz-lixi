@@ -69,7 +69,7 @@ class AIGeneratorService:
     def __init__(self):
         self.primary_api_key = settings.GROQ_API_KEY
         self.backup_api_key = settings.GROQ_API_KEY_CHAT_BOT
-        self.model_name = settings.GROQ_MODEL or "qwen/qwen3.8-27b"
+        self.model_name = settings.GROQ_MODEL or "openai/gpt-oss-120b"
         
         self.primary_client = Groq(api_key=self.primary_api_key) if self.primary_api_key else None
         self.backup_client = Groq(api_key=self.backup_api_key) if self.backup_api_key else None
