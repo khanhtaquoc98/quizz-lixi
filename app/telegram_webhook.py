@@ -233,20 +233,18 @@ async def finalize_round(
 
     ans_key = f"iq:{chat_id}:r:{round_id}:answered"
     cor_key = f"iq:{chat_id}:r:{round_id}:correct"
-    picks_key = f"iq:{chat_id}:r:{round_id}:picks"
     voted_key = f"iq:{chat_id}:r:{round_id}:voted_names"
+    user_pick_key = f"iq:{chat_id}:r:{round_id}:pick_by_uid"
     correct = await redis("LRANGE", cor_key, 0, -1) or []
-    picks = await redis("LRANGE", picks_key, 0, -1) or []
-    await redis("DEL", ans_key, cor_key, picks_key, voted_key)
+    await redis("DEL", ans_key, cor_key, voted_key, user_pick_key)
 
     ans = html.escape(rnd.get("answer_display", ""))
     expl = html.escape(rnd.get("explanation", ""))
     board = await scoreboard(chat_id)
-    picks_block = ("\n\n📋 <b>Lựa chọn đã ghi nhận:</b>\n" + "\n".join(picks)) if picks else ""
 
     if correct:
         names = "\n".join(f"✅ {html.escape(n)}" for n in correct)
-        msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
+        msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
     elif reason_mode == "all_answered":
         if chat_type == "private":
             reason = "Chưa chính xác!"
@@ -254,9 +252,9 @@ async def finalize_round(
             reason = f"Đã đủ {custom_max} người trả lời nhưng chưa ai đúng!"
         else:
             reason = "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
-        msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n{board}"
+        msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
     else:
-        msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n{board}"
+        msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
 
     await send(chat_id, msg, thread_id)
 
@@ -284,7 +282,6 @@ async def process_player_answer(
     round_id = rnd["id"]
     ans_key = f"iq:{chat_id}:r:{round_id}:answered"
     cor_key = f"iq:{chat_id}:r:{round_id}:correct"
-    picks_key = f"iq:{chat_id}:r:{round_id}:picks"
     voted_key = f"iq:{chat_id}:r:{round_id}:voted_names"
 
     uid = str(user["id"])
@@ -294,17 +291,6 @@ async def process_player_answer(
 
     name = display_name(user)
     is_correct = normalize(raw_answer) in rnd["accepted"]
-
-    # Format hiển thị đáp án người chơi đã chọn
-    opts_map = {o["key"].upper(): o["text"] for o in (rnd.get("options") or [])}
-    choice_upper = raw_answer.strip().upper()
-    if choice_upper in opts_map:
-        choice_label = f"{choice_upper}. {opts_map[choice_upper]}"
-    else:
-        choice_label = raw_answer.strip()
-    mark = "✅" if is_correct else "❌"
-    await redis("RPUSH", picks_key, f"{mark} {html.escape(name)}: <b>{html.escape(choice_label)}</b>")
-    await redis("EXPIRE", picks_key, 600)
     await redis("RPUSH", voted_key, name)
     await redis("EXPIRE", voted_key, 600)
 

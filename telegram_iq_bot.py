@@ -467,7 +467,6 @@ class ChatGame:
         self.accepted: set = set()
         self.answered: set = set()       # user đã trả lời câu hiện tại (1 lần / người)
         self.pick_by_uid: Dict[str, str] = {}
-        self.picks: List[str] = []
         self.voted_names: List[str] = []
         self.correct: List[str] = []     # danh sách hiển thị người đúng kèm điểm & giây
         self.first_correct = asyncio.Event()
@@ -583,8 +582,6 @@ class IQBot:
         choice_upper = raw_answer.strip().upper()
         choice_label = f"{choice_upper}. {opts_map[choice_upper]}" if choice_upper in opts_map else raw_answer.strip()
         g.pick_by_uid[uid] = choice_label
-        mark = "✅" if is_correct else "❌"
-        g.picks.append(f"{mark} {html.escape(name)}: <b>{html.escape(choice_label)}</b>")
         g.voted_names.append(name)
 
         if is_correct:
@@ -613,7 +610,7 @@ class IQBot:
                 g.question = q
                 g.accepted = {normalize(a) for a in q["answers"] if normalize(a)}
                 g.answered, g.correct = set(), []
-                g.pick_by_uid, g.picks, g.voted_names = {}, [], []
+                g.pick_by_uid, g.voted_names = {}, []
                 g.first_correct = asyncio.Event()
                 g.all_answered = asyncio.Event()
                 g.history.append(q["question"])
@@ -638,8 +635,8 @@ class IQBot:
                     t_first.cancel()
                     t_all.cancel()
 
-                q, correct, picks, everyone_done, q_msg_id = (
-                    g.question, list(g.correct), list(g.picks), g.all_answered.is_set(), g.question_msg_id
+                q, correct, everyone_done, q_msg_id = (
+                    g.question, list(g.correct), g.all_answered.is_set(), g.question_msg_id
                 )
                 g.question = None
                 g.question_msg_id = None
@@ -650,10 +647,9 @@ class IQBot:
                 ans = html.escape(q.get("answer_display") or q["answers"][0])
                 expl = html.escape(q.get("explanation", ""))
                 board = self.scoreboard(g.chat_id)
-                picks_block = ("\n\n📋 <b>Lựa chọn đã ghi nhận:</b>\n" + "\n".join(picks)) if picks else ""
                 if correct:
                     names = "\n".join(f"✅ {html.escape(n)}" for n in correct)
-                    msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
+                    msg = f"🎉 <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n<b>Trả lời đúng:</b>\n{names}\n\n{board}"
                 elif everyone_done:
                     if g.chat_type == "private":
                         reason = "Chưa chính xác!"
@@ -661,9 +657,9 @@ class IQBot:
                         reason = f"Đã đủ {g.max_answers} người trả lời nhưng chưa ai đúng!"
                     else:
                         reason = "Tất cả thành viên đã trả lời nhưng chưa ai đúng!"
-                    msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n{board}"
+                    msg = f"❌ <b>{reason}</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
                 else:
-                    msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}{picks_block}\n\n{board}"
+                    msg = f"⌛ <b>Hết giờ! Không ai trả lời đúng.</b>\n\n✅ <b>ĐÁP ÁN:</b> {ans}\n💡 {expl}\n\n{board}"
                 await self.send(g.chat_id, msg, thread_id)
                 if g.running:
                     await asyncio.sleep(NEXT_QUESTION_DELAY)
