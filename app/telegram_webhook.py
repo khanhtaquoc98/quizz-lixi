@@ -2,8 +2,12 @@
 Telegram IQ bot - chế độ WEBHOOK (chạy trên Vercel).
 State + bảng điểm lưu ở Redis.
 
+Hỗ trợ 2 dạng câu hỏi (mặc định: mix = xen kẽ tự động, hoặc chọn bằng /mode):
+  - input  : Gõ câu trả lời ngắn trực tiếp vào chat
+  - choice : Trắc nghiệm A / B / C / D bấm Inline Button ngay trên Telegram
+
 Endpoints:
-  POST /api/telegram/webhook        <- Telegram gọi vào
+  POST /api/telegram/webhook        <- Telegram gọi vào (message + callback_query)
   POST /api/telegram/tick           <- tự gọi nội bộ để chạy vòng câu hỏi / sang câu tiếp theo
   GET  /api/telegram/set-webhook    <- đăng ký webhook với Telegram (gọi 1 lần)
 """
@@ -20,6 +24,8 @@ from fastapi import APIRouter, Request, HTTPException
 
 from telegram_iq_bot import (
     normalize, display_name, calc_points, QuestionGenerator,
+    build_mc_keyboard, format_question_message,
+    VALID_MODES, MODE_LABELS,
     ROUND_SECONDS, GRACE_AFTER_CORRECT, NEXT_QUESTION_DELAY,
 )
 
@@ -58,7 +64,7 @@ async def redis(*cmd):
 
 async def get_state(chat_id) -> Dict[str, Any]:
     raw = await redis("GET", f"iq:{chat_id}:state")
-    return json.loads(raw) if raw else {"running": False, "history": []}
+    return json.loads(raw) if raw else {"running": False, "history": [], "mode": "mix"}
 
 
 async def set_state(chat_id, state):
@@ -84,13 +90,45 @@ async def clear_scores(chat_id):
 
 
 # ----------------------------- Telegram -----------------------------
-async def send(chat_id, text, thread_id=None) -> Dict[str, Any]:
-    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+async def send(
+    chat_id,
+    text: str,
+    thread_id=None,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     if thread_id:
         payload["message_thread_id"] = thread_id
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     async with httpx.AsyncClient(timeout=10) as c:
         r = await c.post(f"{TG_API}/sendMessage", json=payload)
         return r.json()
+
+
+async def clear_buttons(chat_id, message_id: Optional[int]):
+    """Gỡ nút bấm A/B/C/D trên tin nhắn câu hỏi sau khi vòng chơi đã đóng."""
+    if not message_id:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            await c.post(
+                f"{TG_API}/editMessageReplyMarkup",
+                json={"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
+            )
+    except Exception:
+        pass
+
+
+async def answer_callback(callback_id: str, text: str, alert: bool = False):
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            await c.post(
+                f"{TG_API}/answerCallbackQuery",
+                json={"callback_query_id": callback_id, "text": text, "show_alert": alert},
+            )
+    except Exception:
+        pass
 
 
 async def get_bot_info() -> Dict[str, Any]:
@@ -160,10 +198,15 @@ async def finalize_round(
     thread_id = st.get("thread_id")
     chat_type = st.get("chat_type", "group")
     custom_max = int(st.get("max_answers") or 0)
+    msg_id = rnd.get("message_id")
+    q_type = rnd.get("q_type", "input")
 
     # Xoá round hiện tại khỏi state
     st.pop("round", None)
     await set_state(chat_id, st)
+
+    if q_type == "choice" and msg_id:
+        await clear_buttons(chat_id, msg_id)
 
     ans_key = f"iq:{chat_id}:r:{round_id}:answered"
     cor_key = f"iq:{chat_id}:r:{round_id}:correct"
@@ -195,6 +238,55 @@ async def finalize_round(
     return True
 
 
+async def process_player_answer(
+    chat_id: int,
+    chat_type: str,
+    st: Dict[str, Any],
+    rnd: Dict[str, Any],
+    user: Dict[str, Any],
+    raw_answer: str,
+    base: str,
+) -> Optional[bool]:
+    """
+    Ghi nhận câu trả lời (từ gõ chữ hoặc bấm nút A/B/C/D).
+    Trả về:
+      - None : người chơi này đã trả lời câu hiện tại rồi (mỗi người chỉ 1 lần)
+      - True : trả lời ĐÚNG
+      - False: trả lời SAI
+    """
+    round_id = rnd["id"]
+    ans_key = f"iq:{chat_id}:r:{round_id}:answered"
+    cor_key = f"iq:{chat_id}:r:{round_id}:correct"
+
+    uid = str(user["id"])
+    if not await redis("SADD", ans_key, uid):
+        return None
+    await redis("EXPIRE", ans_key, 600)
+
+    is_correct = normalize(raw_answer) in rnd["accepted"]
+    if is_correct:
+        started_at = float(rnd.get("started_at") or time.time())
+        elapsed = max(0.0, time.time() - started_at)
+        pts = calc_points(elapsed)
+        name = display_name(user)
+        await redis("RPUSH", cor_key, f"{name} (+{pts}đ - {int(round(elapsed))}s)")
+        await redis("EXPIRE", cor_key, 600)
+        await redis("HINCRBY", f"iq:{chat_id}:scores", uid, pts)
+        await redis("HSET", f"iq:{chat_id}:names", uid, name)
+
+    custom_max = int(st.get("max_answers") or 0)
+    auto_players = int(st.get("auto_players") or (1 if chat_type == "private" else 0))
+    limit = custom_max if custom_max > 0 else auto_players
+    answered_count = int(await redis("SCARD", ans_key) or 0)
+
+    if limit > 0 and answered_count >= limit:
+        await finalize_round(chat_id, round_id, "all_answered", base)
+    elif is_correct and GRACE_AFTER_CORRECT <= 0:
+        await finalize_round(chat_id, round_id, "grace", base)
+
+    return is_correct
+
+
 # ----------------------------- Vòng chơi -----------------------------
 @router.post("/api/telegram/tick")
 async def tick(request: Request):
@@ -210,15 +302,15 @@ async def tick(request: Request):
     st = await get_state(chat_id)
     if not st.get("running") or st.get("loop_id") != loop_id:
         return {"ok": True, "skip": True}
-    # Nếu vẫn đang có 1 round chưa đóng thì không tạo câu hỏi đè lên
     if st.get("round"):
         return {"ok": True, "skip": "round_active"}
 
     thread_id = st.get("thread_id")
     chat_type = st.get("chat_type", "group")
+    mode = st.get("mode") if st.get("mode") in VALID_MODES else "mix"
     auto_players = await get_expected_players(chat_id, chat_type)
 
-    q = await gen.generate(st.get("history", []))
+    q = await gen.generate(st.get("history", []), mode=mode)
     round_id = uuid.uuid4().hex[:8]
     st = await get_state(chat_id)
     if not st.get("running") or st.get("loop_id") != loop_id or st.get("round"):
@@ -230,27 +322,30 @@ async def tick(request: Request):
     st["auto_players"] = auto_players
 
     ans_key, cor_key = f"iq:{chat_id}:r:{round_id}:answered", f"iq:{chat_id}:r:{round_id}:correct"
+    q_type = q.get("q_type", "input")
 
-    # Lưu round đầy đủ đáp án + giải thích để cả webhook lẫn tick đều chốt câu được ngay lập tức
     st["round"] = {
         "id": round_id,
-        "accepted": sorted({normalize(a) for a in q["answers"]}),
-        "answer_display": q["answers"][0],
+        "q_type": q_type,
+        "accepted": sorted({normalize(a) for a in q["answers"] if normalize(a)}),
+        "answer_display": q.get("answer_display") or q["answers"][0],
         "explanation": q.get("explanation", ""),
         "started_at": time.time(),
+        "message_id": None,
     }
     await set_state(chat_id, st)
 
-    max_note = f" • Chốt khi đủ <b>{custom_max}</b> người đoán" if custom_max > 0 else ""
-    await send(chat_id, f"🧠 <b>CÂU HỎI IQ #{st['count']}</b>\n\n{html.escape(q['question'])}\n\n"
-                        f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>{max_note}!\n"
-                        f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)", thread_id)
+    kb = build_mc_keyboard(round_id, q["options"]) if q_type == "choice" else None
+    msg_text = format_question_message(st["count"], q, ROUND_SECONDS, custom_max)
+    sent = await send(chat_id, msg_text, thread_id, reply_markup=kb)
+    sent_msg_id = ((sent or {}).get("result") or {}).get("message_id")
 
     started_at = time.time()
     cur_st = await get_state(chat_id)
     if cur_st.get("round") and cur_st["round"].get("id") == round_id:
         cur_st["round"]["started_at"] = started_at
-        await set_state(cur_st_id := chat_id, cur_st)
+        cur_st["round"]["message_id"] = sent_msg_id
+        await set_state(chat_id, cur_st)
 
     deadline = started_at + ROUND_SECONDS
     first_correct_at = None
@@ -258,7 +353,6 @@ async def tick(request: Request):
 
     while time.time() < deadline:
         await asyncio.sleep(1.0)
-        # Nếu webhook đã chốt vòng này rồi thì thoát ngay
         if await redis("GET", f"iq:{chat_id}:r:{round_id}:closed"):
             return {"ok": True, "closed_by_webhook": True}
 
@@ -291,6 +385,42 @@ async def webhook(request: Request):
     if SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != SECRET:
         raise HTTPException(403)
     upd = await request.json()
+
+    # ---------- 1. Xử lý bấm nút A / B / C / D (callback_query) ----------
+    if "callback_query" in upd:
+        cb = upd["callback_query"] or {}
+        cb_id = cb.get("id", "")
+        data = cb.get("data") or ""
+        user = cb.get("from") or {}
+        cb_msg = cb.get("message") or {}
+        if not data.startswith("iq:") or user.get("is_bot") or not cb_msg:
+            return {"ok": True}
+        parts = data.split(":")
+        if len(parts) != 3:
+            return {"ok": True}
+        _, clicked_round_id, choice_key = parts
+        chat = cb_msg["chat"]
+        chat_id = chat["id"]
+        chat_type = chat.get("type", "group")
+
+        st = await get_state(chat_id)
+        rnd = st.get("round")
+        if not st.get("running") or not rnd or rnd.get("id") != clicked_round_id:
+            await answer_callback(cb_id, "⌛ Câu hỏi này đã kết thúc rồi!")
+            return {"ok": True}
+
+        # Phản hồi toast ngay cho người bấm trước khi có thể chốt vòng (tránh delay UI trên app Telegram)
+        uid = str(user["id"])
+        already = await redis("SISMEMBER", f"iq:{chat_id}:r:{clicked_round_id}:answered", uid)
+        if already:
+            await answer_callback(cb_id, "⚠️ Bạn đã chọn đáp án cho câu này rồi (mỗi người chỉ 1 lần)!", alert=True)
+            return {"ok": True}
+
+        await answer_callback(cb_id, f"✅ Đã ghi nhận lựa chọn: {choice_key}!")
+        await process_player_answer(chat_id, chat_type, st, rnd, user, choice_key, base_url(request))
+        return {"ok": True}
+
+    # ---------- 2. Xử lý tin nhắn văn bản / lệnh ----------
     msg = upd.get("message") or {}
     text = (msg.get("text") or "").strip()
     user = msg.get("from") or {}
@@ -304,40 +434,68 @@ async def webhook(request: Request):
     if text.startswith("/"):
         cmd = text.split()[0].split("@")[0].lower()
         st = await get_state(chat_id)
+        cur_mode = st.get("mode") if st.get("mode") in VALID_MODES else "mix"
+
         if cmd == "/start":
             if st.get("running"):
                 await send(chat_id, "🎮 Trò chơi đang chạy rồi!", thread_id)
                 return {"ok": True}
-            # Kiểm tra quyền đọc tin nhắn thường trong group (Privacy Mode)
             privacy_warn = ""
-            if chat_type != "private":
+            if chat_type != "private" and cur_mode != "choice":
                 me = await get_bot_info()
                 if me and not me.get("can_read_all_group_messages", False):
                     privacy_warn = (
-                        "\n\n⚠️ <b>CHÚ Ý QUAN TRỌNG:</b> Bot đang bật <b>Privacy Mode</b> nên Telegram "
-                        "sẽ KHÔNG gửi tin nhắn trả lời thường (như <code>50</code>, <code>81</code>) cho bot!\n"
-                        "👉 Cách mở: Cấp quyền <b>Admin</b> cho bot trong nhóm này, HOẶC vào @BotFather "
-                        "→ <code>/setprivacy</code> → chọn bot → <b>Disable</b>."
+                        "\n\n⚠️ <b>CHÚ Ý:</b> Bot đang bật <b>Privacy Mode</b> nên câu hỏi dạng gõ chữ sẽ cần "
+                        "cấp quyền <b>Admin</b> cho bot (hoặc tắt <code>/setprivacy</code> trong @BotFather). "
+                        "Riêng câu hỏi bấm nút A/B/C/D vẫn bấm được bình thường!"
                     )
-            st.update(running=True, loop_id=uuid.uuid4().hex, thread_id=thread_id, chat_type=chat_type)
+            st.update(running=True, loop_id=uuid.uuid4().hex, thread_id=thread_id, chat_type=chat_type, mode=cur_mode)
             st.pop("round", None)
             await set_state(chat_id, st)
-            await send(chat_id, "🚀 <b>BẮT ĐẦU ĐỐ VUI IQ!</b>\nGõ đáp án trực tiếp vào chat "
-                                "(không phân biệt hoa/thường, có dấu/không dấu)." + privacy_warn, thread_id)
+            await send(
+                chat_id,
+                f"🚀 <b>BẮT ĐẦU ĐỐ VUI IQ!</b>\n"
+                f"Chế độ câu hỏi: {MODE_LABELS[cur_mode]}\n"
+                f"<i>(Đổi dạng câu hỏi bằng <code>/mode mix</code>, <code>/mode choice</code>, hoặc <code>/mode input</code>)</i>"
+                + privacy_warn,
+                thread_id,
+            )
             await fire_tick(base_url(request), chat_id, st["loop_id"])
         elif cmd == "/pause":
+            rnd = st.get("round")
+            if rnd and rnd.get("q_type") == "choice" and rnd.get("message_id"):
+                await clear_buttons(chat_id, rnd.get("message_id"))
             st.update(running=False, loop_id=None)
             st.pop("round", None)
             await set_state(chat_id, st)
             await send(chat_id, "⏸ <b>Đã tạm dừng.</b> Bấm /start để chơi tiếp.\n\n" + await scoreboard(chat_id), thread_id)
+        elif cmd == "/mode":
+            parts = text.split()
+            if len(parts) >= 2 and parts[1].lower() in VALID_MODES:
+                new_mode = parts[1].lower()
+                st["mode"] = new_mode
+                await set_state(chat_id, st)
+                await send(chat_id, f"🎯 Đã chuyển dạng câu hỏi sang:\n<b>{MODE_LABELS[new_mode]}</b>\n<i>(Áp dụng từ câu hỏi tiếp theo)</i>", thread_id)
+            else:
+                await send(
+                    chat_id,
+                    f"🎯 Chế độ hiện tại: <b>{MODE_LABELS[cur_mode]}</b>\n\n"
+                    f"Chọn dạng câu hỏi:\n"
+                    f"• <code>/mode mix</code> — Xen kẽ nút bấm A/B/C/D & tự gõ đáp án\n"
+                    f"• <code>/mode choice</code> — Chỉ trắc nghiệm bấm nút A/B/C/D\n"
+                    f"• <code>/mode input</code> — Chỉ tự gõ câu trả lời ngắn",
+                    thread_id,
+                )
         elif cmd == "/reset":
             await clear_scores(chat_id)
             await send(chat_id, "🔄 <b>Đã reset bảng điểm.</b>", thread_id)
         elif cmd == "/end":
-            max_keep = st.get("max_answers")
-            new_st = {"running": False, "history": []}
-            if max_keep:
-                new_st["max_answers"] = max_keep
+            rnd = st.get("round")
+            if rnd and rnd.get("q_type") == "choice" and rnd.get("message_id"):
+                await clear_buttons(chat_id, rnd.get("message_id"))
+            new_st: Dict[str, Any] = {"running": False, "history": [], "mode": cur_mode}
+            if st.get("max_answers"):
+                new_st["max_answers"] = st["max_answers"]
             await set_state(chat_id, new_st)
             board = await scoreboard(chat_id, "🏁 <b>KẾT THÚC TRÒ CHƠI - BẢNG ĐIỂM CUỐI</b>")
             await clear_scores(chat_id)
@@ -361,7 +519,6 @@ async def webhook(request: Request):
                     st["max_answers"] = val
                     await set_state(chat_id, st)
                     await send(chat_id, f"⚙️ Đã cài đặt: đủ <b>{val} người trả lời</b> sẽ chốt đáp án ngay!", thread_id)
-                    # Nếu đang có câu hỏi active và số người đã trả lời >= max mới -> chốt luôn!
                     rnd = st.get("round")
                     if st.get("running") and rnd:
                         answered_count = int(await redis("SCARD", f"iq:{chat_id}:r:{rnd['id']}:answered") or 0)
@@ -371,42 +528,12 @@ async def webhook(request: Request):
                 await send(chat_id, "⚠️ Cú pháp: <code>/max {số_người}</code> (ví dụ: <code>/max 5</code>, dùng <code>/max 0</code> để bỏ giới hạn).", thread_id)
         return {"ok": True}
 
-    # ---- trả lời ----
+    # ---- trả lời bằng gõ chữ ----
     st = await get_state(chat_id)
     rnd = st.get("round")
     if not st.get("running") or not rnd:
         return {"ok": True}
-    round_id = rnd["id"]
-    ans_key = f"iq:{chat_id}:r:{round_id}:answered"
-    cor_key = f"iq:{chat_id}:r:{round_id}:correct"
-
-    uid = str(user["id"])
-    if not await redis("SADD", ans_key, uid):
-        return {"ok": True}  # đã trả lời rồi -> mỗi người 1 lần
-    await redis("EXPIRE", ans_key, 600)
-
-    is_correct = normalize(text) in rnd["accepted"]
-    if is_correct:
-        started_at = float(rnd.get("started_at") or time.time())
-        elapsed = max(0.0, time.time() - started_at)
-        pts = calc_points(elapsed)
-        name = display_name(user)
-        await redis("RPUSH", cor_key, f"{name} (+{pts}đ - {int(round(elapsed))}s)")
-        await redis("EXPIRE", cor_key, 600)
-        await redis("HINCRBY", f"iq:{chat_id}:scores", uid, pts)
-        await redis("HSET", f"iq:{chat_id}:names", uid, name)
-
-    # Kiểm tra chốt ngay lập tức tại webhook nếu đã đủ số người trả lời (hoặc GRACE=0 khi có người đúng)
-    custom_max = int(st.get("max_answers") or 0)
-    auto_players = int(st.get("auto_players") or (1 if chat_type == "private" else 0))
-    limit = custom_max if custom_max > 0 else auto_players
-    answered_count = int(await redis("SCARD", ans_key) or 0)
-
-    if limit > 0 and answered_count >= limit:
-        await finalize_round(chat_id, round_id, "all_answered", base_url(request))
-    elif is_correct and GRACE_AFTER_CORRECT <= 0:
-        await finalize_round(chat_id, round_id, "grace", base_url(request))
-
+    await process_player_answer(chat_id, chat_type, st, rnd, user, text, base_url(request))
     return {"ok": True}
 
 
@@ -416,7 +543,11 @@ async def set_webhook(request: Request, secret: str = ""):
         raise HTTPException(403, "Sai secret")
     url = f"{base_url(request)}/api/telegram/webhook"
     async with httpx.AsyncClient(timeout=10) as c:
-        payload = {"url": url, "allowed_updates": ["message"], "drop_pending_updates": True}
+        payload = {
+            "url": url,
+            "allowed_updates": ["message", "callback_query"],
+            "drop_pending_updates": True,
+        }
         if SECRET:
             payload["secret_token"] = SECRET
         r1 = await c.post(f"{TG_API}/setWebhook", json=payload)
@@ -424,6 +555,7 @@ async def set_webhook(request: Request, secret: str = ""):
         await c.post(f"{TG_API}/setMyCommands", json={"commands": [
             {"command": "start", "description": "Bắt đầu trò chơi"},
             {"command": "pause", "description": "Tạm dừng"},
+            {"command": "mode", "description": "Đổi dạng câu hỏi (mix / choice / input)"},
             {"command": "max", "description": "Giới hạn số người trả lời (/max 5)"},
             {"command": "score", "description": "Xem bảng điểm"},
             {"command": "reset", "description": "Reset bảng điểm"},
@@ -432,6 +564,7 @@ async def set_webhook(request: Request, secret: str = ""):
     me_info = (me.json() or {}).get("result") or {}
     return {
         "webhook_url": url,
+        "allowed_updates": ["message", "callback_query"],
         "can_read_all_group_messages": me_info.get("can_read_all_group_messages"),
         "bot_username": me_info.get("username"),
         "telegram": r1.json(),

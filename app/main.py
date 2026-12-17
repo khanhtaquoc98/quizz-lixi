@@ -24,7 +24,9 @@ app = FastAPI(
 )
 
 from app.telegram_webhook import router as telegram_router
+from app.external_quiz_api import router as external_quiz_router
 app.include_router(telegram_router)
+app.include_router(external_quiz_router)
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):

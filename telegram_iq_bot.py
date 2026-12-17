@@ -2,12 +2,18 @@
 Telegram IQ Quiz Bot - AI Được Lì Xì
 Chạy:  venv/bin/python telegram_iq_bot.py
 
+Hỗ trợ 2 dạng câu hỏi (xen kẽ hoặc chọn bằng /mode):
+  - input  : Gõ câu trả lời ngắn trực tiếp vào chat
+  - choice : Trắc nghiệm A / B / C / D bấm nút trực tiếp trên Telegram
+
 Lệnh trong group:
   /start  - bắt đầu (hoặc tiếp tục) trò chơi
   /pause  - tạm dừng (giữ bảng điểm)
+  /mode   - chọn dạng câu hỏi: /mode mix | /mode choice | /mode input
+  /max    - giới hạn số người trả lời (/max 5, /max 0 để tự động)
+  /score  - xem bảng điểm hiện tại
   /reset  - reset bảng điểm
   /end    - kết thúc, show bảng điểm và xoá dữ liệu điểm
-  /score  - xem bảng điểm hiện tại
 """
 import asyncio
 import html
@@ -18,6 +24,7 @@ import random
 import re
 import time
 import unicodedata
+import uuid
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
@@ -30,7 +37,7 @@ load_dotenv(BASE_DIR / ".env")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 GROQ_KEYS = [k for k in (os.getenv("GROQ_API_KEY_CHAT_BOT", "").strip(), os.getenv("GROQ_API_KEY", "").strip()) if k]
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 ROUND_SECONDS = int(os.getenv("IQ_ROUND_SECONDS", "60"))
 GRACE_AFTER_CORRECT = int(os.getenv("IQ_GRACE_AFTER_CORRECT", "10"))  # chờ thêm sau người đúng đầu tiên
 NEXT_QUESTION_DELAY = int(os.getenv("IQ_NEXT_DELAY", "5"))
@@ -54,11 +61,54 @@ FALLBACK = [
      "explanation": "Dãy Fibonacci: 5 + 8 = 13."},
 ]
 
+FALLBACK_MC = [
+    {
+        "question": "Tháng nào trong năm có 28 ngày?",
+        "options": [
+            {"key": "A", "text": "Chỉ tháng 2"},
+            {"key": "B", "text": "Tháng 2 năm nhuận"},
+            {"key": "C", "text": "Tất cả 12 tháng"},
+            {"key": "D", "text": "Không tháng nào"},
+        ],
+        "answer_key": "C",
+        "explanation": "Tháng nào trong năm cũng có ít nhất 28 ngày (từ ngày 1 đến ngày 28), nên đáp án đúng là Tất cả 12 tháng (C).",
+    },
+    {
+        "question": " Bạn vượt qua người đang chạy ở vị trí thứ 2 trong cuộc đua. Lúc này bạn đứng thứ mấy?",
+        "options": [
+            {"key": "A", "text": "Thứ nhất"},
+            {"key": "B", "text": "Thứ hai"},
+            {"key": "C", "text": "Thứ ba"},
+            {"key": "D", "text": "Thứ tư"},
+        ],
+        "answer_key": "B",
+        "explanation": "Khi vượt qua người thứ hai thì bạn thế chỗ của họ, còn người đứng thứ nhất vẫn ở phía trước, nên bạn đứng Thứ hai (B).",
+    },
+    {
+        "question": "Hành tinh nào lớn nhất trong Hệ Mặt Trời?",
+        "options": [
+            {"key": "A", "text": "Trái Đất"},
+            {"key": "B", "text": "Sao Thổ"},
+            {"key": "C", "text": "Sao Mộc"},
+            {"key": "D", "text": "Sao Hải Vương"},
+        ],
+        "answer_key": "C",
+        "explanation": "Sao Mộc (C) là hành tinh lớn nhất trong Hệ Mặt Trời, khối lượng lớn hơn tất cả hành tinh khác cộng lại.",
+    },
+]
+
 TOPICS = [
     "dãy số logic", "toán đố tính nhẩm", "câu đố mẹo chữ nghĩa tiếng Việt", "suy luận quan hệ gia đình",
     "địa lý thế giới (thủ đô, quốc gia)", "con vật", "đồng hồ & thời gian", "hình học đơn giản (đếm cạnh, góc)",
     "câu đố dân gian Việt Nam", "logic suy luận ngắn", "khoa học phổ thông", "lịch sử Việt Nam (tên nhân vật)",
 ]
+
+VALID_MODES = ("mix", "choice", "input")
+MODE_LABELS = {
+    "mix": "🎲 Kết hợp (Trắc nghiệm nút bấm A/B/C/D + Tự gõ đáp án)",
+    "choice": "🔘 Chỉ Trắc nghiệm (Bấm nút A / B / C / D)",
+    "input": "⌨️ Chỉ Tự gõ đáp án ngắn",
+}
 
 
 # ----------------------------- helpers -----------------------------
@@ -91,6 +141,44 @@ def calc_points(elapsed: float) -> int:
     return 1
 
 
+def build_mc_keyboard(round_id: str, options: List[Dict[str, str]]) -> Dict[str, Any]:
+    """Tạo Inline Keyboard Telegram cho 4 đáp án A, B, C, D."""
+    rows = []
+    for opt in options:
+        key = opt["key"].upper()
+        label = f"{key}. {opt['text']}"
+        if len(label) > 60:
+            label = label[:57] + "..."
+        rows.append([{"text": label, "callback_data": f"iq:{round_id}:{key}"}])
+    return {"inline_keyboard": rows}
+
+
+def format_question_message(count: int, q: Dict[str, Any], round_seconds: int, custom_max: int = 0) -> str:
+    """Format nội dung tin nhắn câu hỏi cho cả 2 dạng input & choice."""
+    q_type = q.get("q_type", "input")
+    max_note = f" • Chốt khi đủ <b>{custom_max}</b> người đoán" if custom_max > 0 else ""
+    if q_type == "choice":
+        opts_lines = "\n".join(
+            f"<b>{html.escape(o['key'])}.</b> {html.escape(o['text'])}"
+            for o in (q.get("options") or [])
+        )
+        return (
+            f"🧠 <b>CÂU HỎI IQ #{count}</b> <i>(Trắc nghiệm)</i>\n\n"
+            f"{html.escape(q['question'])}\n\n"
+            f"{opts_lines}\n\n"
+            f"👆 <b>Bấm nút A / B / C / D bên dưới</b> (hoặc gõ A/B/C/D)\n"
+            f"⏱ {round_seconds} giây • Mỗi người <b>1 lần</b>{max_note}!\n"
+            f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)"
+        )
+    return (
+        f"🧠 <b>CÂU HỎI IQ #{count}</b> <i>(Tự nhập đáp án)</i>\n\n"
+        f"{html.escape(q['question'])}\n\n"
+        f"⌨️ <b>Gõ đáp án trực tiếp vào chat</b>\n"
+        f"⏱ {round_seconds} giây • Mỗi người <b>1 lần</b>{max_note}!\n"
+        f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)"
+    )
+
+
 def load_scores() -> Dict[str, Dict[str, Dict[str, Any]]]:
     try:
         return json.loads(SCORES_FILE.read_text(encoding="utf-8"))
@@ -113,6 +201,7 @@ class QuestionGenerator:
     def __init__(self):
         self.clients = [Groq(api_key=k) for k in GROQ_KEYS]
 
+    # ---------- Short Answer (input) ----------
     def _prompt(self, topic: str, history: List[str]) -> str:
         avoid = "\n".join(f"- {q}" for q in history[-30:]) or "(chưa có)"
         return f"""Tạo 1 câu hỏi IQ / đố vui bằng tiếng Việt, chủ đề: {topic}.
@@ -134,6 +223,34 @@ Trả về JSON đúng thứ tự các trường sau:
   "answers": ["Đáp án chuẩn", "biến thể 2", "..."]
 }}"""
 
+    # ---------- Multiple Choice (A/B/C/D buttons) ----------
+    def _prompt_mc(self, topic: str, history: List[str]) -> str:
+        avoid = "\n".join(f"- {q}" for q in history[-30:]) or "(chưa có)"
+        target_key = random.choice(["A", "B", "C", "D"])
+        return f"""Tạo 1 câu hỏi IQ / đố vui TRẮC NGHIỆM 4 lựa chọn (A, B, C, D) bằng tiếng Việt, chủ đề: {topic}.
+
+YÊU CẦU NGHIÊM NGẶT:
+1. Giải nháp từng bước trong trường "reasoning" TRƯỚC để tìm ra đáp án đúng duy nhất 100%.
+2. Đặt phương án đúng vào vị trí "{target_key}", 3 phương án còn lại là nhiễu hợp lý nhưng CHẮC CHẮN SAI.
+3. Mỗi lựa chọn ngắn gọn (1 - 8 từ) để hiển thị đẹp trên nút bấm điện thoại.
+4. "explanation": 1-2 câu giải thích sạch sẽ, mạch lạc, nêu rõ nội dung phương án đúng. KHÔNG chứa từ "Chờ đã", "Khoan", "Lỗi dịch", "Nhầm".
+5. KHÔNG lặp lại các câu sau:
+{avoid}
+
+Trả về JSON đúng thứ tự các trường sau:
+{{
+  "question": "...",
+  "reasoning": "nháp kiểm tra logic từng bước để chốt đáp án đúng duy nhất",
+  "options": [
+    {{"key": "A", "text": "..."}},
+    {{"key": "B", "text": "..."}},
+    {{"key": "C", "text": "..."}},
+    {{"key": "D", "text": "..."}}
+  ],
+  "explanation": "lời giải thích ngắn gọn nêu rõ nội dung đáp án đúng",
+  "answer_key": "{target_key}"
+}}"""
+
     @staticmethod
     def _is_consistent(data: Dict[str, Any]) -> bool:
         """Kiểm tra đáp án và lời giải thích có khớp nhau và không bị lọt văn phong tự sửa lưng."""
@@ -147,11 +264,10 @@ Trả về JSON đúng thứ tự các trường sau:
         norm_answers = [normalize(a) for a in answers if normalize(a)]
         if not norm_answers:
             return False
-        # Ít nhất một biến thể của đáp án phải xuất hiện trong lời giải thích
         return any(f" {na} " in norm_expl for na in norm_answers)
 
     def _verify_and_fix(self, client: Groq, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Dùng bước kiểm định nhanh ở temperature=0 nếu câu hỏi có dấu hiệu lệch đáp án / giải thích."""
+        """Dùng bước kiểm định nhanh ở temperature=0.1 nếu câu hỏi có dấu hiệu lệch đáp án / giải thích."""
         check_prompt = f"""Kiểm tra và sửa lại câu hỏi đố vui sau cho ĐÚNG LOGIC 100% và ĐỒNG NHẤT giữa đáp án với lời giải thích:
 Câu hỏi: {data.get("question")}
 Đáp án hiện tại: {data.get("answers")}
@@ -217,7 +333,6 @@ Trả về JSON: {{"question": "...", "explanation": "...", "answers": ["...", "
                             continue
                         if self._is_consistent(data):
                             return data
-                        # Nếu lời giải thích mâu thuẫn với đáp án -> cho AI thẩm định & sửa lại ở temp=0.1
                         log.info("Phát hiện đáp án & giải thích lệch nhau, đang tự thẩm định lại...")
                         fixed = self._verify_and_fix(client, data)
                         if fixed:
@@ -227,25 +342,125 @@ Trả về JSON: {{"question": "...", "explanation": "...", "answers": ["...", "
                     break
         return None
 
-    async def generate(self, history: List[str]) -> Dict[str, Any]:
+    def _call_mc(self, prompt: str) -> Optional[Dict[str, Any]]:
+        for client in self.clients:
+            for _attempt in range(2):
+                try:
+                    res = client.chat.completions.create(
+                        model=GROQ_MODEL,
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Bạn là chuyên gia ra đề trắc nghiệm IQ chính xác tuyệt đối. "
+                                    "Tính nháp kỹ trong 'reasoning' trước, đảm bảo chỉ có duy nhất 1 đáp án đúng khớp 'answer_key' và 'explanation'. "
+                                    "Chỉ trả về JSON hợp lệ."
+                                ),
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        temperature=0.4,
+                        response_format={"type": "json_object"},
+                    )
+                    raw = res.choices[0].message.content or ""
+                    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
+                    m = re.search(r"\{.*\}", raw, re.S)
+                    data = json.loads(m.group(0)) if m else None
+                    if not data or not data.get("question") or not data.get("options"):
+                        continue
+                    keys = ["A", "B", "C", "D"]
+                    opts: List[Dict[str, str]] = []
+                    raw_opts = data["options"]
+                    if isinstance(raw_opts, list) and len(raw_opts) >= 4:
+                        for i, item in enumerate(raw_opts[:4]):
+                            if isinstance(item, dict):
+                                k = str(item.get("key") or keys[i]).strip().upper()[:1]
+                                t = str(item.get("text") or "").strip()
+                                t = re.sub(r"^[A-Da-d][\.\)\:\-]\s*", "", t).strip()
+                                opts.append({"key": k if k in keys else keys[i], "text": t})
+                            else:
+                                t = re.sub(r"^[A-Da-d][\.\)\:\-]\s*", "", str(item)).strip()
+                                opts.append({"key": keys[i], "text": t})
+                    if len(opts) != 4 or any(not o["text"] for o in opts):
+                        continue
+                    ans_key = str(data.get("answer_key") or data.get("answer") or "").strip().upper()[:1]
+                    if ans_key not in keys:
+                        continue
+                    expl = str(data.get("explanation") or "").strip()
+                    if not expl or DOUBT_PATTERNS.search(expl):
+                        continue
+                    correct_opt = next((o for o in opts if o["key"] == ans_key), opts[0])
+                    # Kiểm tra lời giải thích không khẳng định một đáp án khác mâu thuẫn
+                    norm_expl = f" {normalize(expl)} "
+                    norm_text = normalize(correct_opt["text"])
+                    if norm_text and f" {norm_text} " not in norm_expl and f" {ans_key.lower()} " not in norm_expl:
+                        continue
+                    return {
+                        "q_type": "choice",
+                        "question": str(data["question"]).strip(),
+                        "options": opts,
+                        "answer_key": ans_key,
+                        "answer_display": f"{ans_key}. {correct_opt['text']}",
+                        "answers": [f"{ans_key}. {correct_opt['text']}", ans_key, correct_opt["text"]],
+                        "explanation": expl,
+                    }
+                except Exception as e:
+                    log.warning("Groq MC lỗi: %s", e)
+                    break
+        return None
+
+    @staticmethod
+    def _pack_fallback_mc(item: Dict[str, Any]) -> Dict[str, Any]:
+        ans_key = item["answer_key"]
+        opt_text = next((o["text"] for o in item["options"] if o["key"] == ans_key), "")
+        return {
+            "q_type": "choice",
+            "question": item["question"],
+            "options": item["options"],
+            "answer_key": ans_key,
+            "answer_display": f"{ans_key}. {opt_text}",
+            "answers": [f"{ans_key}. {opt_text}", ans_key, opt_text],
+            "explanation": item.get("explanation", ""),
+        }
+
+    async def generate(self, history: List[str], mode: str = "input") -> Dict[str, Any]:
+        chosen = random.choice(["choice", "input"]) if mode == "mix" else mode
+        topic = random.choice(TOPICS)
+
+        if chosen == "choice":
+            data = None
+            if self.clients:
+                data = await asyncio.to_thread(self._call_mc, self._prompt_mc(topic, history))
+            if not data:
+                pool = [q for q in FALLBACK_MC if q["question"] not in history] or FALLBACK_MC
+                data = self._pack_fallback_mc(random.choice(pool))
+            return data
+
+        # input (short answer)
         data = None
         if self.clients:
-            data = await asyncio.to_thread(self._call, self._prompt(random.choice(TOPICS), history))
+            data = await asyncio.to_thread(self._call, self._prompt(topic, history))
         if not data:
             pool = [q for q in FALLBACK if q["question"] not in history] or FALLBACK
             data = dict(random.choice(pool))
+        data["q_type"] = "input"
+        data["options"] = []
+        data["answer_display"] = data["answers"][0]
         return data
 
 
-# ----------------------------- Game -----------------------------
+# ----------------------------- Game (Polling local) -----------------------------
 class ChatGame:
     def __init__(self, chat_id: int):
         self.chat_id = chat_id
         self.chat_type = "group"
+        self.mode = "mix"                # mix | choice | input
         self.expected_players = 0
         self.max_answers = 0
         self.running = False
         self.task: Optional[asyncio.Task] = None
+        self.round_id: str = ""
+        self.question_msg_id: Optional[int] = None
         self.question: Optional[Dict[str, Any]] = None
         self.round_started_at: float = 0.0
         self.accepted: set = set()
@@ -263,14 +478,44 @@ class IQBot:
         self.games: Dict[int, ChatGame] = {}
         self.scores = load_scores()  # {chat_id: {user_id: {"name", "score"}}}
 
-    async def send(self, chat_id: int, text: str, thread_id: Optional[int] = None):
-        payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    async def send(
+        self,
+        chat_id: int,
+        text: str,
+        thread_id: Optional[int] = None,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> Optional[int]:
+        payload: Dict[str, Any] = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
         if thread_id:
             payload["message_thread_id"] = thread_id
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         try:
-            await self.http.post(f"{API}/sendMessage", json=payload)
+            r = await self.http.post(f"{API}/sendMessage", json=payload)
+            return ((r.json() or {}).get("result") or {}).get("message_id")
         except Exception as e:
             log.error("sendMessage lỗi: %s", e)
+            return None
+
+    async def clear_buttons(self, chat_id: int, message_id: Optional[int]):
+        if not message_id:
+            return
+        try:
+            await self.http.post(
+                f"{API}/editMessageReplyMarkup",
+                json={"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
+            )
+        except Exception:
+            pass
+
+    async def answer_callback(self, callback_id: str, text: str, alert: bool = False):
+        try:
+            await self.http.post(
+                f"{API}/answerCallbackQuery",
+                json={"callback_query_id": callback_id, "text": text, "show_alert": alert},
+            )
+        except Exception:
+            pass
 
     async def get_expected_players(self, chat_id: int, chat_type: str) -> int:
         if chat_type == "private":
@@ -299,26 +544,47 @@ class IQBot:
                  for i, r in enumerate(rows)]
         return title + "\n" + "\n".join(lines)
 
+    def _record_answer(self, g: ChatGame, user: Dict[str, Any], raw_answer: str) -> Optional[bool]:
+        """Trả về None nếu user đã trả lời rồi, True nếu đúng, False nếu sai."""
+        uid = str(user["id"])
+        if uid in g.answered:
+            return None
+        g.answered.add(uid)
+        is_correct = normalize(raw_answer) in g.accepted
+        if is_correct:
+            elapsed = max(0.0, time.time() - (g.round_started_at or time.time()))
+            pts = calc_points(elapsed)
+            name = display_name(user)
+            g.correct.append(f"{name} (+{pts}đ - {int(round(elapsed))}s)")
+            board = self.scores.setdefault(str(g.chat_id), {})
+            entry = board.setdefault(uid, {"name": name, "score": 0})
+            entry["name"], entry["score"] = name, entry["score"] + pts
+            save_scores(self.scores)
+            g.first_correct.set()
+        if g.expected_players > 0 and len(g.answered) >= g.expected_players:
+            g.all_answered.set()
+        return is_correct
+
     # ---------- game loop ----------
     async def run_game(self, g: ChatGame, thread_id):
         try:
             while g.running:
-                q = await self.gen.generate(g.history)
+                q = await self.gen.generate(g.history, mode=g.mode)
                 if not g.running:
                     break
                 auto_players = await self.get_expected_players(g.chat_id, g.chat_type)
                 g.expected_players = g.max_answers if g.max_answers > 0 else auto_players
+                g.round_id = uuid.uuid4().hex[:8]
                 g.question = q
-                g.accepted = {normalize(a) for a in q["answers"]}
+                g.accepted = {normalize(a) for a in q["answers"] if normalize(a)}
                 g.answered, g.correct = set(), []
                 g.first_correct = asyncio.Event()
                 g.all_answered = asyncio.Event()
                 g.history.append(q["question"])
-                max_note = f" • Tối đa <b>{g.max_answers}</b> lượt trả lời" if g.max_answers > 0 else ""
-                await self.send(g.chat_id,
-                                f"🧠 <b>CÂU HỎI IQ #{len(g.history)}</b>\n\n{html.escape(q['question'])}\n\n"
-                                f"⏱ {ROUND_SECONDS} giây • Mỗi người chỉ được trả lời <b>1 lần</b>{max_note}!\n"
-                                f"🎯 Điểm tốc độ: ≤10s (+4đ) • ≤20s (+3đ) • ≤40s (+2đ) • >40s (+1đ)", thread_id)
+
+                kb = build_mc_keyboard(g.round_id, q["options"]) if q.get("q_type") == "choice" else None
+                msg_text = format_question_message(len(g.history), q, ROUND_SECONDS, g.max_answers)
+                g.question_msg_id = await self.send(g.chat_id, msg_text, thread_id, reply_markup=kb)
                 g.round_started_at = time.time()
 
                 loop = asyncio.get_running_loop()
@@ -328,7 +594,6 @@ class IQBot:
                 try:
                     done, _ = await asyncio.wait({t_first, t_all}, timeout=ROUND_SECONDS, return_when=asyncio.FIRST_COMPLETED)
                     if t_first in done and not g.all_answered.is_set():
-                        # có người đúng và vẫn còn người chưa trả lời -> chờ thêm thời gian ân hạn hoặc đến khi tất cả trả lời
                         grace = max(0, min(GRACE_AFTER_CORRECT, deadline - loop.time()))
                         if grace > 0:
                             await asyncio.wait({t_all}, timeout=grace)
@@ -336,11 +601,14 @@ class IQBot:
                     t_first.cancel()
                     t_all.cancel()
 
-                q, correct, everyone_done = g.question, list(g.correct), g.all_answered.is_set()
+                q, correct, everyone_done, q_msg_id = g.question, list(g.correct), g.all_answered.is_set(), g.question_msg_id
                 g.question = None
+                g.question_msg_id = None
+                if q and q.get("q_type") == "choice":
+                    await self.clear_buttons(g.chat_id, q_msg_id)
                 if not g.running and not correct:
                     break
-                ans = html.escape(q["answers"][0])
+                ans = html.escape(q.get("answer_display") or q["answers"][0])
                 expl = html.escape(q.get("explanation", ""))
                 board = self.scoreboard(g.chat_id)
                 if correct:
@@ -373,6 +641,28 @@ class IQBot:
         g.task = None
 
     # ---------- handlers ----------
+    async def handle_callback(self, cb: Dict[str, Any]):
+        cb_id = cb.get("id", "")
+        data = cb.get("data") or ""
+        user = cb.get("from") or {}
+        msg = cb.get("message") or {}
+        if not data.startswith("iq:") or user.get("is_bot") or not msg:
+            return
+        parts = data.split(":")
+        if len(parts) != 3:
+            return
+        _, round_id, choice_key = parts
+        chat_id = msg["chat"]["id"]
+        g = self.game(chat_id)
+        if not g.running or not g.question or g.round_id != round_id:
+            await self.answer_callback(cb_id, "⌛ Câu hỏi này đã kết thúc rồi!")
+            return
+        res = self._record_answer(g, user, choice_key)
+        if res is None:
+            await self.answer_callback(cb_id, "⚠️ Bạn đã chọn đáp án cho câu này rồi (mỗi người 1 lần)!", alert=True)
+        else:
+            await self.answer_callback(cb_id, f"✅ Đã ghi nhận lựa chọn: {choice_key}!")
+
     async def handle(self, msg: Dict[str, Any]):
         text = (msg.get("text") or "").strip()
         user = msg.get("from") or {}
@@ -390,13 +680,33 @@ class IQBot:
                 if g.running:
                     return await self.send(chat_id, "🎮 Trò chơi đang chạy rồi!", thread_id)
                 g.running = True
-                await self.send(chat_id, "🚀 <b>BẮT ĐẦU ĐỐ VUI IQ!</b>\nGõ đáp án trực tiếp vào chat "
-                                         "(không phân biệt hoa/thường, có dấu/không dấu).", thread_id)
+                await self.send(
+                    chat_id,
+                    f"🚀 <b>BẮT ĐẦU ĐỐ VUI IQ!</b>\n"
+                    f"Chế độ hiện tại: {MODE_LABELS[g.mode]}\n"
+                    f"<i>(Đổi chế độ bằng <code>/mode mix</code>, <code>/mode choice</code>, hoặc <code>/mode input</code>)</i>",
+                    thread_id,
+                )
                 g.task = asyncio.create_task(self.run_game(g, thread_id))
             elif cmd == "/pause":
                 self.stop_game(g)
                 await self.send(chat_id, "⏸ <b>Đã tạm dừng.</b> Bấm /start để chơi tiếp.\n\n"
                                 + self.scoreboard(chat_id), thread_id)
+            elif cmd == "/mode":
+                parts = text.split()
+                if len(parts) >= 2 and parts[1].lower() in VALID_MODES:
+                    g.mode = parts[1].lower()
+                    await self.send(chat_id, f"🎯 Đã chuyển chế độ câu hỏi sang:\n<b>{MODE_LABELS[g.mode]}</b>", thread_id)
+                else:
+                    await self.send(
+                        chat_id,
+                        f"🎯 Chế độ hiện tại: <b>{MODE_LABELS[g.mode]}</b>\n\n"
+                        f"Chọn chế độ:\n"
+                        f"• <code>/mode mix</code> — Xen kẽ nút bấm A/B/C/D & tự gõ đáp án\n"
+                        f"• <code>/mode choice</code> — Chỉ trắc nghiệm bấm nút A/B/C/D\n"
+                        f"• <code>/mode input</code> — Chỉ tự gõ câu trả lời ngắn",
+                        thread_id,
+                    )
             elif cmd == "/reset":
                 self.scores.pop(str(chat_id), None)
                 save_scores(self.scores)
@@ -432,25 +742,10 @@ class IQBot:
                     await self.send(chat_id, "⚠️ Cú pháp: <code>/max {số_người}</code> (ví dụ: <code>/max 5</code>, dùng <code>/max 0</code> để bỏ giới hạn).", thread_id)
             return
 
-        # ---- trả lời ----
+        # ---- trả lời bằng gõ chữ ----
         if not g.running or not g.question:
             return
-        uid = str(user["id"])
-        if uid in g.answered:
-            return  # mỗi người chỉ 1 lần
-        g.answered.add(uid)
-        if normalize(text) in g.accepted:
-            elapsed = max(0.0, time.time() - (g.round_started_at or time.time()))
-            pts = calc_points(elapsed)
-            name = display_name(user)
-            g.correct.append(f"{name} (+{pts}đ - {int(round(elapsed))}s)")
-            board = self.scores.setdefault(str(chat_id), {})
-            entry = board.setdefault(uid, {"name": name, "score": 0})
-            entry["name"], entry["score"] = name, entry["score"] + pts
-            save_scores(self.scores)
-            g.first_correct.set()
-        if g.expected_players > 0 and len(g.answered) >= g.expected_players:
-            g.all_answered.set()
+        self._record_answer(g, user, text)
 
     async def poll(self):
         if not BOT_TOKEN:
@@ -459,6 +754,7 @@ class IQBot:
         await self.http.post(f"{API}/setMyCommands", json={"commands": [
             {"command": "start", "description": "Bắt đầu trò chơi"},
             {"command": "pause", "description": "Tạm dừng"},
+            {"command": "mode", "description": "Đổi dạng câu hỏi (mix / choice / input)"},
             {"command": "max", "description": "Giới hạn số người trả lời (/max 5)"},
             {"command": "score", "description": "Xem bảng điểm"},
             {"command": "reset", "description": "Reset bảng điểm"},
@@ -468,12 +764,16 @@ class IQBot:
         offset = 0
         while True:
             try:
-                r = await self.http.get(f"{API}/getUpdates",
-                                        params={"offset": offset, "timeout": 50, "allowed_updates": '["message"]'})
+                r = await self.http.get(
+                    f"{API}/getUpdates",
+                    params={"offset": offset, "timeout": 50, "allowed_updates": '["message","callback_query"]'},
+                )
                 for upd in r.json().get("result", []):
                     offset = upd["update_id"] + 1
                     if "message" in upd:
                         asyncio.create_task(self.handle(upd["message"]))
+                    elif "callback_query" in upd:
+                        asyncio.create_task(self.handle_callback(upd["callback_query"]))
             except Exception as e:
                 log.warning("Polling lỗi: %s", e)
                 await asyncio.sleep(3)
