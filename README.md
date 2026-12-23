@@ -106,6 +106,7 @@ Cấu hình lưu ở Redis nếu có (`QUIZZ_REDIS_URL` / `REDIS_URL`, hoặc `U
 - `POST /api/quiz/generate`: Tạo câu hỏi cho độ tuổi (Body: `{"age": 4}`).
 - `POST /api/quiz/submit`: Kiểm tra đáp án và nhận tiền lì xì (Body: `{"question_id": "...", "age": 4, "selected_option": "A", "correct_answer": "A"}`).
 - `GET /api/lixi/config`: Cấu hình công khai của các mode (không lộ tỉ lệ trúng).
-- `POST /api/lixi/number/pick`: Mở một số (Body: `{"number": 7}`).
+- `POST /api/lixi/number/pick`: Mở một số (Body: `{"number": 7, "board_id": "..."}`, bỏ `board_id` để bắt đầu bảng mới).
+- `POST /api/lixi/number/open-all`: Mở các bao còn lại của bảng (Body: `{"board_id": "..."}`).
 - `POST /api/lixi/wheel/spin`: Lấy kết quả vòng quay.
 - `GET|PUT /api/admin/config`: Đọc/ghi cấu hình (header `X-Admin-Password`).

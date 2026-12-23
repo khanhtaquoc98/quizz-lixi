@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -19,7 +19,7 @@ class NumberPrize(BaseModel):
 
 class NumberModeConfig(BaseModel):
     enabled: bool = True
-    # True: xáo tiền sau mỗi lượt. False: số 1, 2, 3... nhận tiền theo đúng thứ tự khai báo.
+    # True: xáo tiền mỗi bảng mới. False: số 1, 2, 3... nhận tiền theo đúng thứ tự khai báo.
     shuffle: bool = True
     prizes: List[NumberPrize] = Field(default_factory=lambda: [
         NumberPrize(amount=5000, quantity=3),
@@ -91,5 +91,9 @@ class GameConfig(BaseModel):
         }
 
 
-class PickNumberRequest(BaseModel):
+class NumberBoardRequest(BaseModel):
+    board_id: Optional[str] = Field(None, max_length=64, description="Bỏ trống để bắt đầu bảng mới")
+
+
+class PickNumberRequest(NumberBoardRequest):
     number: int = Field(..., ge=1, le=100)

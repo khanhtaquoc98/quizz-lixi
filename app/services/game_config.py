@@ -16,7 +16,7 @@ class ConfigStorageError(RuntimeError):
     pass
 
 
-def _has_redis() -> bool:
+def has_redis() -> bool:
     return bool(store.REDIS_TCP_URL or store.REDIS_URL)
 
 
@@ -24,7 +24,7 @@ async def read_config() -> GameConfig:
     """Đọc cấu hình đang lưu, báo lỗi nếu nơi lưu có sự cố (dùng cho admin)."""
     global _last_good
     try:
-        if _has_redis():
+        if has_redis():
             raw = await store.redis("GET", REDIS_KEY)
         else:
             raw = CONFIG_FILE.read_text(encoding="utf-8") if CONFIG_FILE.exists() else None
@@ -48,7 +48,7 @@ async def save_config(config: GameConfig) -> None:
     global _last_good
     raw = config.model_dump_json(indent=2)
     try:
-        if _has_redis():
+        if has_redis():
             if await store.redis("SET", REDIS_KEY, raw) not in ("OK", True):
                 raise RuntimeError("Redis không xác nhận đã lưu")
         elif os.getenv("VERCEL"):

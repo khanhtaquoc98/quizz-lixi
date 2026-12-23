@@ -801,6 +801,12 @@ button:focus-visible {
   margin: 0 auto;
 }
 
+.number-actions {
+  display: flex;
+  justify-content: center;
+  margin-top: 28px;
+}
+
 .number-card {
   position: relative;
   aspect-ratio: 3 / 4;
@@ -844,7 +850,6 @@ button:focus-visible {
   font-size: 1.2rem;
   padding: 0 2px;
   box-shadow: none;
-  opacity: 0.6;
   animation: none;
 }
 
@@ -855,7 +860,6 @@ button:focus-visible {
 }
 
 .number-card.is-open.is-picked {
-  opacity: 1;
   color: #b91c1c;
   font-size: 1.45rem;
   transform: scale(1.1);
@@ -981,6 +985,7 @@ button:focus-visible {
 }
 
 .btn-hold-spin:disabled,
+.btn-back-home:disabled,
 .btn-read-quiz:disabled {
   opacity: 0.55;
   cursor: default;

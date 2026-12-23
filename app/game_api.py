@@ -2,13 +2,15 @@
 import asyncio
 import hmac
 import secrets
+from typing import List, Optional, Tuple
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 
 from app.config import settings
-from app.models.game import GameConfig, PickNumberRequest
+from app.models.game import GameConfig, NumberBoardRequest, PickNumberRequest
 from app.services.game_config import ConfigStorageError, get_config, read_config, save_config
+from app.services.number_board import create_board, load_board
 
 router = APIRouter()
 _rng = secrets.SystemRandom()
@@ -19,17 +21,35 @@ async def public_config():
     return (await get_config()).public()
 
 
-@router.post("/api/lixi/number/pick")
-async def pick_number(req: PickNumberRequest):
+async def _get_board(board_id: Optional[str]) -> Tuple[str, List[int]]:
+    """Lấy bảng đang chơi, hoặc tạo bảng mới nếu chưa có board_id."""
     cfg = (await get_config()).number
     if not cfg.enabled:
         raise HTTPException(status_code=403, detail="Mode chọn số đang tắt")
-    if req.number > cfg.total:
-        raise HTTPException(status_code=409, detail="Bảng số vừa thay đổi, mời bạn chọn lại")
-    board = [p.amount for p in cfg.prizes for _ in range(p.quantity)]
-    if cfg.shuffle:
-        _rng.shuffle(board)
-    return {"number": req.number, "amount": board[req.number - 1], "board": board}
+    try:
+        if not board_id:
+            return await create_board(cfg)
+        amounts = await load_board(board_id, cfg)
+    except Exception as e:
+        print("[number_board]", e)
+        raise HTTPException(status_code=503, detail="Chưa mở được bao, bạn thử lại nhé!")
+    if amounts is None:
+        raise HTTPException(status_code=409, detail="Bảng số đã được làm mới, mời bạn chọn lại")
+    return board_id, amounts
+
+
+@router.post("/api/lixi/number/pick")
+async def pick_number(req: PickNumberRequest):
+    board_id, amounts = await _get_board(req.board_id)
+    if req.number > len(amounts):
+        raise HTTPException(status_code=409, detail="Bảng số đã được làm mới, mời bạn chọn lại")
+    return {"board_id": board_id, "number": req.number, "amount": amounts[req.number - 1]}
+
+
+@router.post("/api/lixi/number/open-all")
+async def open_all_numbers(req: NumberBoardRequest):
+    board_id, amounts = await _get_board(req.board_id)
+    return {"board_id": board_id, "amounts": amounts}
 
 
 @router.post("/api/lixi/wheel/spin")

@@ -578,7 +578,9 @@ async function postGame(url, body) {
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    throw new Error(typeof data.detail === 'string' ? data.detail : 'Chưa nhận được kết quả, bạn thử lại nhé!');
+    const err = new Error(typeof data.detail === 'string' ? data.detail : 'Chưa nhận được kết quả, bạn thử lại nhé!');
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -608,7 +610,7 @@ async function openMode(mode) {
   if (mode === 'quiz') {
     showScreen('screen-age');
   } else if (mode === 'number') {
-    startNumberRound();
+    openNumberScreen();
     showScreen('screen-number');
   } else {
     resetWheel();
@@ -629,7 +631,7 @@ function playAgain() {
   else openMode(state.mode);
 }
 
-function showPrize(amount, detail) {
+function showPrize(amount) {
   const won = amount > 0;
   document.getElementById('congrat-icon-box').innerHTML = `
     <div class="lixi-coin-badge">${won ? '🧧' : '🍀'}</div>
@@ -639,11 +641,8 @@ function showPrize(amount, detail) {
   titleEl.textContent = won ? '🎉 CHÚC MỪNG BẠN!' : 'CHÚC BẠN MAY MẮN LẦN SAU!';
   titleEl.style.color = won ? '#dc2626' : '#e11d48';
   document.getElementById('congrat-prize-text').textContent = `${formatMoney(amount)} Lì Xì`;
-  const detailEl = document.getElementById('congrat-detail-text');
-  detailEl.textContent = detail;
-  detailEl.hidden = !detail;
-  document.getElementById('btn-play-again').textContent =
-    state.mode === 'wheel' ? 'Quay Tiếp 🎡' : 'Chọn Số Tiếp 🧧';
+  document.getElementById('congrat-detail-text').hidden = true;
+  document.getElementById('btn-play-again').textContent = 'Quay Tiếp 🎡';
   showScreen('screen-congrat');
 }
 
@@ -656,29 +655,65 @@ function celebrate(amount) {
 // -----------------------------------------------------------
 // 11. MODE CHỌN SỐ
 // -----------------------------------------------------------
-function startNumberRound() {
-  renderNumberGrid(state.config.number.count);
-  setNumberBusy(false);
-  document.getElementById('number-status').textContent = 'Mỗi bao giấu một số tiền, chọn số mấy?';
+// Bảng đang chơi: { id, count, opened: { số: tiền } }. Giữ lại khi rời màn hoặc tải lại trang.
+const BOARD_KEY = 'lixi_number_board';
+let numberBoard = null;
+try {
+  numberBoard = JSON.parse(localStorage.getItem(BOARD_KEY));
+} catch (e) {
+  console.warn('Không đọc được bảng số cũ:', e);
 }
 
-function renderNumberGrid(count) {
+function saveNumberBoard() {
+  localStorage.setItem(BOARD_KEY, JSON.stringify(numberBoard));
+}
+
+function newNumberBoard() {
+  roundId++;
+  numberBoard = { id: null, count: state.config.number.count, opened: {} };
+  saveNumberBoard();
+  renderNumberBoard();
+}
+
+function openNumberScreen() {
+  if (!numberBoard || numberBoard.count !== state.config.number.count) newNumberBoard();
+  else renderNumberBoard();
+}
+
+function renderNumberBoard() {
   const grid = document.getElementById('number-grid');
   grid.innerHTML = '';
-  for (let n = 1; n <= count; n++) {
+  for (let n = 1; n <= numberBoard.count; n++) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'number-card';
+    btn.dataset.number = n;
     btn.textContent = n;
     btn.setAttribute('aria-label', `Số ${n}`);
     btn.addEventListener('click', () => pickNumber(n));
     grid.appendChild(btn);
+    if (n in numberBoard.opened) openNumberCard(btn, n, numberBoard.opened[n]);
   }
+  setNumberBusy(false);
+  document.getElementById('number-status').textContent = closedNumberCards().length
+    ? 'Mỗi bao giấu một số tiền, chọn số mấy?'
+    : 'Đã mở hết các bao!';
+}
+
+function closedNumberCards() {
+  return [...document.querySelectorAll('.number-card:not(.is-open)')];
 }
 
 function setNumberBusy(busy) {
-  document.querySelectorAll('.number-card').forEach(b => { b.disabled = busy; });
-  document.getElementById('btn-random-number').disabled = busy;
+  document.querySelectorAll('.number-card').forEach(b => {
+    b.disabled = busy || b.classList.contains('is-open');
+  });
+  document.getElementById('btn-random-number').disabled = busy || !closedNumberCards().length;
+  const allOpen = !closedNumberCards().length;
+  const openAllBtn = document.getElementById('btn-open-all');
+  openAllBtn.disabled = busy;
+  openAllBtn.hidden = allOpen;
+  document.getElementById('btn-reset-board').hidden = !allOpen;
 }
 
 function openNumberCard(card, number, amount) {
@@ -687,51 +722,79 @@ function openNumberCard(card, number, amount) {
   card.classList.add('is-open');
 }
 
+async function handleNumberError(err, round) {
+  if (err.status === 409) { // bảng hết hạn hoặc admin vừa đổi cấu hình
+    await refreshConfig();
+    if (round !== roundId) return;
+    newNumberBoard();
+  } else {
+    setNumberBusy(false);
+  }
+  document.getElementById('number-status').textContent = err.message;
+}
+
+/** Lật các bao còn lại để xem, không cộng vào tiền đã nhận. */
+async function openAllNumbers() {
+  const round = ++roundId;
+  playSound('click');
+  setNumberBusy(true);
+  try {
+    const result = await postGame('/api/lixi/number/open-all', { board_id: numberBoard.id });
+    if (round !== roundId) return;
+    numberBoard.id = result.board_id;
+    result.amounts.forEach((amount, i) => { numberBoard.opened[i + 1] = amount; });
+    saveNumberBoard();
+    closedNumberCards().forEach(card => {
+      const n = Number(card.dataset.number);
+      openNumberCard(card, n, numberBoard.opened[n]);
+    });
+    setNumberBusy(false);
+    document.getElementById('number-status').textContent = 'Đã mở hết các bao!';
+  } catch (err) {
+    if (round === roundId) await handleNumberError(err, round);
+  }
+}
+
 async function pickNumber(number) {
   const round = ++roundId;
   const statusEl = document.getElementById('number-status');
-  const cards = [...document.querySelectorAll('.number-card')];
-  const picked = cards[number - 1];
+  const picked = document.querySelector(`.number-card[data-number="${number}"]`);
   playSound('click');
   setNumberBusy(true);
+  document.querySelectorAll('.number-card.is-picked').forEach(c => c.classList.remove('is-picked'));
   picked.classList.add('is-picked');
   statusEl.textContent = `Đang mở bao số ${number}...`;
 
   let result;
   try {
-    [result] = await Promise.all([postGame('/api/lixi/number/pick', { number }), wait(900)]);
+    [result] = await Promise.all([
+      postGame('/api/lixi/number/pick', { number, board_id: numberBoard.id }), wait(900)]);
   } catch (err) {
     if (round !== roundId) return;
-    await refreshConfig();
-    if (round !== roundId) return;
-    startNumberRound();
-    statusEl.textContent = err.message;
+    picked.classList.remove('is-picked');
+    await handleNumberError(err, round);
     return;
   }
   if (round !== roundId) return;
 
+  numberBoard.id = result.board_id;
+  numberBoard.opened[number] = result.amount;
+  saveNumberBoard();
   openNumberCard(picked, number, result.amount);
-  statusEl.textContent = `Số ${number} có ${formatMoney(result.amount)}!`;
   celebrate(result.amount);
-
-  await wait(900);
-  if (round !== roundId) return;
-  // Mở các bao còn lại để người chơi thấy mình vừa bỏ lỡ gì
-  cards.forEach((card, i) => {
-    if (card !== picked && i < result.board.length) openNumberCard(card, i + 1, result.board[i]);
-  });
-  await wait(2000);
-  if (round !== roundId) return;
-  showPrize(result.amount, `Bạn đã mở bao lì xì số ${number}.`);
+  setNumberBusy(false);
+  statusEl.textContent = `Số ${number} có ${formatMoney(result.amount)}!`
+    + (closedNumberCards().length ? '' : ' Đã mở hết các bao.');
 }
 
 async function pickRandomNumber() {
-  const cards = [...document.querySelectorAll('.number-card')];
+  const cards = closedNumberCards();
+  if (!cards.length) return;
   const round = ++roundId;
   setNumberBusy(true);
-  let index = 0;
-  // Đèn chạy qua các số rồi chậm dần
-  for (let i = 0; i < 14; i++) {
+  let index = Math.floor(Math.random() * cards.length);
+  // Đèn chạy qua các bao chưa mở rồi chậm dần
+  for (let i = 0; i < 14 && cards.length > 1; i++) {
     cards[index].classList.remove('is-hover');
     let next = Math.floor(Math.random() * (cards.length - 1));
     if (next >= index) next++;
@@ -742,7 +805,7 @@ async function pickRandomNumber() {
     if (round !== roundId) return;
   }
   cards[index].classList.remove('is-hover');
-  pickNumber(index + 1);
+  pickNumber(Number(cards[index].dataset.number));
 }
 
 // -----------------------------------------------------------
@@ -897,7 +960,7 @@ async function spinWheel(power, direction) {
   celebrate(result.amount);
   await wait(1300);
   if (round !== roundId) return;
-  showPrize(result.amount, '');
+  showPrize(result.amount);
 }
 
 function initWheel() {
