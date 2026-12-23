@@ -1,3 +1,4 @@
+import hashlib
 import traceback
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
@@ -16,6 +17,7 @@ from app.models.quiz import (
 )
 from app.services.question_bank import EXACT_AGES, get_age_info
 from app.services.ai_generator import ai_service
+from app.services.game_config import get_config
 
 app = FastAPI(
     title="Ai Được Lì Xì",
@@ -25,8 +27,10 @@ app = FastAPI(
 
 from app.telegram_webhook import router as telegram_router
 from app.external_quiz_api import router as external_quiz_router
+from app.game_api import router as game_router
 app.include_router(telegram_router)
 app.include_router(external_quiz_router)
+app.include_router(game_router)
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
@@ -74,32 +78,38 @@ def get_asset_content(rel_path: str) -> str:
                 pass
     return ""
 
-@app.get("/api/index.py", response_class=HTMLResponse)
-@app.get("/app/main.py", response_class=HTMLResponse)
-async def vercel_fallback(request: Request):
+def asset_url(rel_path: str) -> str:
+    """Gắn mã theo nội dung file để trình duyệt không dùng JS/CSS cũ sau khi deploy."""
+    version = hashlib.md5(get_asset_content(rel_path).encode("utf-8")).hexdigest()[:8]
+    return f"/static/{rel_path}?v={version}"
+
+templates.env.globals["asset_url"] = asset_url
+
+async def render_index(request: Request):
     return templates.TemplateResponse(
         request=request,
         name="index.html",
         context={
             "title": "Ai Được Lì Xì",
             "exact_ages": EXACT_AGES,
+            "game_config": (await get_config()).public(),
             "inline_css": get_asset_content("css/style.css"),
             "inline_js": get_asset_content("js/app.js")
         }
     )
 
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_page(request: Request):
+    return templates.TemplateResponse(request=request, name="admin.html", context={})
+
+@app.get("/api/index.py", response_class=HTMLResponse)
+@app.get("/app/main.py", response_class=HTMLResponse)
+async def vercel_fallback(request: Request):
+    return await render_index(request)
+
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    return templates.TemplateResponse(
-        request=request,
-        name="index.html",
-        context={
-            "title": "Ai Được Lì Xì",
-            "exact_ages": EXACT_AGES,
-            "inline_css": get_asset_content("css/style.css"),
-            "inline_js": get_asset_content("js/app.js")
-        }
-    )
+    return await render_index(request)
 
 @app.get("/api/ages")
 async def get_ages():
@@ -110,8 +120,13 @@ async def get_ages():
 
 @app.post("/api/quiz/generate", response_model=QuizQuestion)
 async def generate_quiz(req: GenerateQuizRequest):
+    cfg = (await get_config()).quiz
+    if not cfg.enabled:
+        raise HTTPException(status_code=403, detail="Mode đố vui đang tắt")
     try:
         question = await ai_service.generate_quiz(age=req.age)
+        question.reward_correct = cfg.reward_correct
+        question.reward_wrong = cfg.reward_wrong
         return question
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi tạo câu hỏi: {str(e)}")
@@ -120,15 +135,17 @@ async def generate_quiz(req: GenerateQuizRequest):
 async def submit_answer(req: SubmitAnswerRequest):
     is_correct = (req.selected_option.strip().upper() == req.correct_answer.strip().upper())
     
-    # User requirement: Lì xì mặc định 50k nếu đúng / 5k nếu sai
-    reward = 50000 if is_correct else 5000
+    # Mức thưởng lấy từ cấu hình admin (mặc định 50k nếu đúng / 5k nếu sai)
+    cfg = (await get_config()).quiz
+    reward = cfg.reward_correct if is_correct else cfg.reward_wrong
+    reward_text = f"{reward:,}".replace(",", ".") + "đ"
     
     if is_correct:
         title = "🎉 CHÚC MỪNG BẠN ĐÃ ĐÚNG! 🧧"
-        msg = f"Xuất sắc! Bạn đã chọn đúng đáp án {req.correct_answer} và nhận được 50k Lì Xì!"
+        msg = f"Xuất sắc! Bạn đã chọn đúng đáp án {req.correct_answer} và nhận được {reward_text} Lì Xì!"
     else:
         title = "🌸 TIẾC QUÁ, CHƯA CHÍNH XÁC! 🧧"
-        msg = f"Đáp án đúng là {req.correct_answer}. Bạn nhận được 5k An Ủi nhé!"
+        msg = f"Đáp án đúng là {req.correct_answer}. Bạn nhận được {reward_text} An Ủi nhé!"
 
     return SubmitAnswerResponse(
         is_correct=is_correct,

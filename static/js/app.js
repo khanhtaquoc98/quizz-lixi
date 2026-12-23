@@ -1,9 +1,11 @@
 /**
  * TÊN WEBAPP: AI ĐƯỢC LÌ XÌ
- * 3 MÀN HÌNH:
+ * MÀN HÌNH CHỌN MODE -> Quizz đố vui | Chọn số lì xì | Vòng quay -> Màn hình chúc mừng
+ *
+ * MODE QUIZZ:
  * 1. Màn hình chọn tuổi (từ 3 tuổi đến Đại học, không gom nhóm, chủ đề tự do)
  * 2. Màn hình quizz (câu hỏi + 4 đáp án A, B, C, D)
- * 3. Màn hình chúc mừng (thưởng lì xì 50k nếu đúng / 5k nếu sai + nút quay lại)
+ * 3. Màn hình chúc mừng (mức thưởng lấy từ cấu hình admin + nút quay lại)
  */
 
 // Global State
@@ -13,6 +15,8 @@ const state = {
   totalLixi: parseInt(localStorage.getItem('lixi_balance') || '0', 10),
   soundEnabled: localStorage.getItem('lixi_sound') !== 'false',
   isAnswered: false,
+  config: window.LIXI_CONFIG,
+  mode: 'quiz',
 };
 
 // -----------------------------------------------------------
@@ -64,6 +68,18 @@ function playSound(type) {
         osc.start(now + idx * 0.1);
         osc.stop(now + idx * 0.1 + 0.35);
       });
+    } else if (type === 'tick') {
+      // Tiếng kim chạm vạch vòng quay
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(1100, now);
+      gain.gain.setValueAtTime(0.05, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.03);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.03);
     } else if (type === 'wrong') {
       // Gentle boing
       const osc = ctx.createOscillator();
@@ -84,7 +100,7 @@ function playSound(type) {
 }
 
 // -----------------------------------------------------------
-// 2. SCREEN NAVIGATION (3 SCREENS)
+// 2. SCREEN NAVIGATION
 // -----------------------------------------------------------
 function showScreen(screenId) {
   document.querySelectorAll('.screen-container').forEach(el => {
@@ -111,6 +127,7 @@ document.addEventListener('DOMContentLoaded', () => {
   updateBalanceDisplay();
   initSoundToggle();
   initKeyboardNav();
+  initWheel();
   if ('speechSynthesis' in window) {
     window.speechSynthesis.getVoices();
     window.speechSynthesis.onvoiceschanged = () => {
@@ -210,7 +227,7 @@ function renderQuizScreen(q) {
     autoReadTimer = null;
   }
   autoReadTimer = setTimeout(() => {
-    if (!state.isAnswered && state.currentQuestion === q) {
+    if (state.config.quiz.auto_read && !state.isAnswered && state.currentQuestion === q) {
       readQuizAloud();
     }
   }, 200);
@@ -233,7 +250,7 @@ async function handleSelectOption(selectedKey, clickedBtn) {
   document.querySelectorAll('.quiz-opt-btn').forEach(b => b.disabled = true);
 
   const isCorrect = (selectedKey.toUpperCase() === q.answer.toUpperCase());
-  const reward = isCorrect ? 50000 : 5000; // 50k nếu đúng, 5k nếu sai
+  const reward = isCorrect ? q.reward_correct : q.reward_wrong;
 
   if (isCorrect) {
     clickedBtn.classList.add('is-correct');
@@ -249,12 +266,11 @@ async function handleSelectOption(selectedKey, clickedBtn) {
   }
 
   // Update total money
-  state.totalLixi += reward;
-  localStorage.setItem('lixi_balance', state.totalLixi);
-  updateBalanceDisplay();
+  addReward(reward);
 
   // Transition to Screen 3 after 600ms
   setTimeout(() => {
+    if (state.currentQuestion !== q) return; // đã rời màn quizz
     renderCongratScreen(isCorrect, q, reward);
     showScreen('screen-congrat');
   }, 650);
@@ -268,6 +284,8 @@ function renderCongratScreen(isCorrect, q, reward) {
   const titleEl = document.getElementById('congrat-title-text');
   const prizeEl = document.getElementById('congrat-prize-text');
   const detailEl = document.getElementById('congrat-detail-text');
+  detailEl.hidden = false;
+  document.getElementById('btn-play-again').textContent = 'Quay Lại Chọn Tuổi ↩';
 
   // Find correct option text
   const correctOpt = (q.options || []).find(o => o.key.toUpperCase() === q.answer.toUpperCase());
@@ -288,7 +306,7 @@ function renderCongratScreen(isCorrect, q, reward) {
     `;
     titleEl.textContent = '🎉 CHÚC MỪNG BẠN ĐÃ TRẢ LỜI ĐÚNG!';
     titleEl.style.color = '#dc2626';
-    prizeEl.textContent = '50k Lì Xì';
+    prizeEl.textContent = `${formatMoney(reward)} Lì Xì`;
     detailEl.innerHTML = `
       ${questionHeaderHtml}
       <div style="margin-bottom: 8px; text-align: left;">
@@ -306,7 +324,7 @@ function renderCongratScreen(isCorrect, q, reward) {
     `;
     titleEl.textContent = 'TIẾC QUÁ, CHƯA CHÍNH XÁC!';
     titleEl.style.color = '#e11d48';
-    prizeEl.textContent = '5k An Ủi';
+    prizeEl.textContent = `${formatMoney(reward)} An Ủi`;
     detailEl.innerHTML = `
       ${questionHeaderHtml}
       <div style="margin-bottom: 8px; text-align: left;">
@@ -526,4 +544,447 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;');
+}
+
+
+// -----------------------------------------------------------
+// 10. CHỌN MODE & PHẦN DÙNG CHUNG CỦA MODE CHỌN SỐ / VÒNG QUAY
+// -----------------------------------------------------------
+// Tăng mỗi khi vào hoặc rời một ván, để kết quả của ván cũ không hiện nhầm.
+let roundId = 0;
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function formatMoney(amount) {
+  if (amount >= 1000000 && amount % 100000 === 0) {
+    return `${(amount / 1000000).toLocaleString('vi-VN')} triệu`;
+  }
+  if (amount >= 1000 && amount % 1000 === 0) return `${(amount / 1000).toLocaleString('vi-VN')}k`;
+  return `${amount.toLocaleString('vi-VN')}đ`;
+}
+
+function addReward(amount) {
+  state.totalLixi += amount;
+  localStorage.setItem('lixi_balance', state.totalLixi);
+  updateBalanceDisplay();
+}
+
+async function postGame(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    cache: 'no-store',
+    body: JSON.stringify(body || {})
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(typeof data.detail === 'string' ? data.detail : 'Chưa nhận được kết quả, bạn thử lại nhé!');
+  }
+  return res.json();
+}
+
+async function refreshConfig() {
+  try {
+    const res = await fetch('/api/lixi/config', { cache: 'no-store' });
+    if (res.ok) state.config = await res.json();
+  } catch (e) {
+    console.warn('Không tải được cấu hình mới, dùng cấu hình hiện có:', e);
+  }
+  document.querySelectorAll('.mode-card').forEach(card => {
+    card.hidden = !state.config[card.dataset.mode].enabled;
+  });
+}
+
+async function openMode(mode) {
+  playSound('click');
+  const round = ++roundId;
+  await refreshConfig();
+  if (round !== roundId) return;
+  if (!state.config[mode].enabled) {
+    alert('Trò chơi này vừa được tắt, bạn chọn trò khác nhé!');
+    return;
+  }
+  state.mode = mode;
+  if (mode === 'quiz') {
+    showScreen('screen-age');
+  } else if (mode === 'number') {
+    startNumberRound();
+    showScreen('screen-number');
+  } else {
+    resetWheel();
+    showScreen('screen-wheel');
+  }
+}
+
+function returnToModeScreen() {
+  playSound('click');
+  roundId++;
+  stopReadQuiz();
+  state.currentQuestion = null;
+  showScreen('screen-mode');
+}
+
+function playAgain() {
+  if (state.mode === 'quiz') returnToAgeScreen();
+  else openMode(state.mode);
+}
+
+function showPrize(amount, detail) {
+  const won = amount > 0;
+  document.getElementById('congrat-icon-box').innerHTML = `
+    <div class="lixi-coin-badge">${won ? '🧧' : '🍀'}</div>
+    <div class="lixi-tag-name">${won ? 'LÌ XÌ' : 'MAY MẮN'}</div>
+  `;
+  const titleEl = document.getElementById('congrat-title-text');
+  titleEl.textContent = won ? '🎉 CHÚC MỪNG BẠN!' : 'CHÚC BẠN MAY MẮN LẦN SAU!';
+  titleEl.style.color = won ? '#dc2626' : '#e11d48';
+  document.getElementById('congrat-prize-text').textContent = `${formatMoney(amount)} Lì Xì`;
+  const detailEl = document.getElementById('congrat-detail-text');
+  detailEl.textContent = detail;
+  detailEl.hidden = !detail;
+  document.getElementById('btn-play-again').textContent =
+    state.mode === 'wheel' ? 'Quay Tiếp 🎡' : 'Chọn Số Tiếp 🧧';
+  showScreen('screen-congrat');
+}
+
+function celebrate(amount) {
+  addReward(amount);
+  playSound(amount > 0 ? 'correct' : 'wrong');
+  if (amount > 0) triggerConfetti();
+}
+
+// -----------------------------------------------------------
+// 11. MODE CHỌN SỐ
+// -----------------------------------------------------------
+function startNumberRound() {
+  renderNumberGrid(state.config.number.count);
+  setNumberBusy(false);
+  document.getElementById('number-status').textContent = 'Mỗi bao giấu một số tiền, chọn số mấy?';
+}
+
+function renderNumberGrid(count) {
+  const grid = document.getElementById('number-grid');
+  grid.innerHTML = '';
+  for (let n = 1; n <= count; n++) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'number-card';
+    btn.textContent = n;
+    btn.setAttribute('aria-label', `Số ${n}`);
+    btn.addEventListener('click', () => pickNumber(n));
+    grid.appendChild(btn);
+  }
+}
+
+function setNumberBusy(busy) {
+  document.querySelectorAll('.number-card').forEach(b => { b.disabled = busy; });
+  document.getElementById('btn-random-number').disabled = busy;
+}
+
+function openNumberCard(card, number, amount) {
+  card.innerHTML = `<small>Số ${number}</small>${formatMoney(amount)}`;
+  card.setAttribute('aria-label', `Số ${number}: ${formatMoney(amount)}`);
+  card.classList.add('is-open');
+}
+
+async function pickNumber(number) {
+  const round = ++roundId;
+  const statusEl = document.getElementById('number-status');
+  const cards = [...document.querySelectorAll('.number-card')];
+  const picked = cards[number - 1];
+  playSound('click');
+  setNumberBusy(true);
+  picked.classList.add('is-picked');
+  statusEl.textContent = `Đang mở bao số ${number}...`;
+
+  let result;
+  try {
+    [result] = await Promise.all([postGame('/api/lixi/number/pick', { number }), wait(900)]);
+  } catch (err) {
+    if (round !== roundId) return;
+    await refreshConfig();
+    if (round !== roundId) return;
+    startNumberRound();
+    statusEl.textContent = err.message;
+    return;
+  }
+  if (round !== roundId) return;
+
+  openNumberCard(picked, number, result.amount);
+  statusEl.textContent = `Số ${number} có ${formatMoney(result.amount)}!`;
+  celebrate(result.amount);
+
+  await wait(900);
+  if (round !== roundId) return;
+  // Mở các bao còn lại để người chơi thấy mình vừa bỏ lỡ gì
+  cards.forEach((card, i) => {
+    if (card !== picked && i < result.board.length) openNumberCard(card, i + 1, result.board[i]);
+  });
+  await wait(2000);
+  if (round !== roundId) return;
+  showPrize(result.amount, `Bạn đã mở bao lì xì số ${number}.`);
+}
+
+async function pickRandomNumber() {
+  const cards = [...document.querySelectorAll('.number-card')];
+  const round = ++roundId;
+  setNumberBusy(true);
+  let index = 0;
+  // Đèn chạy qua các số rồi chậm dần
+  for (let i = 0; i < 14; i++) {
+    cards[index].classList.remove('is-hover');
+    let next = Math.floor(Math.random() * (cards.length - 1));
+    if (next >= index) next++;
+    index = next;
+    cards[index].classList.add('is-hover');
+    playSound('tick');
+    await wait(60 + i * 12);
+    if (round !== roundId) return;
+  }
+  cards[index].classList.remove('is-hover');
+  pickNumber(index + 1);
+}
+
+// -----------------------------------------------------------
+// 12. MODE VÒNG QUAY: VUỐT (MOBILE) HOẶC GIỮ NÚT (MÁY TÍNH)
+// -----------------------------------------------------------
+const WHEEL_COLORS = [
+  ['#dc2626', '#ffffff'], ['#fde68a', '#7c2d12'], ['#0369a1', '#ffffff'], ['#fecdd3', '#881337'],
+  ['#047857', '#ffffff'], ['#fed7aa', '#7c2d12'], ['#6d28d9', '#ffffff'], ['#bae6fd', '#0c4a6e'],
+];
+const MIN_SPEED = 360;    // độ/giây khi quay nhẹ nhất
+const MAX_SPEED = 1800;   // độ/giây khi quay mạnh nhất
+const MIN_SWIPE = 120;    // vuốt chậm hơn mức này thì chưa tính là quay
+const MIN_SPIN_SECONDS = 2.8;
+
+const wheel = { angle: 0, segments: [], busy: false, drag: null, holdStart: null };
+
+function hasFinePointer() {
+  return window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+}
+
+function setWheelAngle(angle) {
+  const step = 360 / wheel.segments.length;
+  if (wheel.busy && Math.floor(angle / step) !== Math.floor(wheel.angle / step)) tickPointer();
+  wheel.angle = angle;
+  document.getElementById('wheel-disc').style.transform = `rotate(${angle}deg)`;
+}
+
+let lastTick = 0;
+function tickPointer() {
+  const now = performance.now();
+  if (now - lastTick < 45) return;
+  lastTick = now;
+  playSound('tick');
+  document.getElementById('wheel-pointer').animate(
+    [{ transform: 'rotate(-14deg)' }, { transform: 'rotate(0deg)' }], { duration: 90 });
+}
+
+function drawWheel(segments) {
+  wheel.segments = segments;
+  const step = 360 / segments.length;
+  const point = (deg, r) => {
+    const rad = (deg - 90) * Math.PI / 180;
+    return `${(r * Math.cos(rad)).toFixed(3)} ${(r * Math.sin(rad)).toFixed(3)}`;
+  };
+  const fontSize = segments.length > 12 ? 7 : segments.length > 8 ? 8.5 : 10.5;
+  const parts = segments.map((amount, i) => {
+    // Ô cuối không được trùng màu với ô đầu
+    const clash = i === segments.length - 1 && i % WHEEL_COLORS.length === 0;
+    const [bg, fg] = WHEEL_COLORS[clash ? 3 : i % WHEEL_COLORS.length];
+    const mid = (i + 0.5) * step;
+    return `
+      <path d="M0 0 L${point(i * step, 98)} A98 98 0 0 1 ${point((i + 1) * step, 98)} Z"
+        fill="${bg}" stroke="#fffbeb" stroke-width="1.2"/>
+      <text transform="rotate(${mid - 90}) translate(90 0)" text-anchor="end" dominant-baseline="central"
+        font-size="${fontSize}" fill="${fg}">${amount > 0 ? formatMoney(amount) : 'Hụt rồi'}</text>`;
+  });
+  document.getElementById('wheel-disc').innerHTML =
+    `<svg viewBox="-100 -100 200 200" role="img" aria-label="Vòng quay gồm: ${segments.map(formatMoney).join(', ')}">${parts.join('')}</svg>`;
+}
+
+function setPower(power) {
+  document.getElementById('power-fill').style.transform = `scaleX(${power})`;
+}
+
+function setWheelBusy(busy) {
+  wheel.busy = busy;
+  document.getElementById('btn-hold-spin').disabled = busy;
+  document.getElementById('wheel-disc').classList.toggle('is-busy', busy);
+}
+
+function resetWheel() {
+  wheel.drag = null;
+  wheel.holdStart = null;
+  setWheelBusy(false);
+  setPower(0);
+  drawWheel(state.config.wheel.segments);
+  setWheelAngle(wheel.angle % 360);
+  document.getElementById('wheel-status').textContent = hasFinePointer()
+    ? 'Giữ nút càng lâu, vòng quay càng mạnh.'
+    : 'Vuốt càng mạnh, quay càng lâu.';
+}
+
+/** Chạy onFrame mỗi khung hình tới khi nó trả về true hoặc ván bị huỷ. */
+function animateRound(round, onFrame) {
+  return new Promise(resolve => {
+    const start = performance.now();
+    const frame = now => {
+      if (round !== roundId) return resolve(false);
+      if (onFrame(Math.max(0, now - start) / 1000)) return resolve(true);
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  });
+}
+
+/** Giảm tốc mượt từ vận tốc speed và đi đúng quãng distance (độ). */
+function decelerate(round, direction, speed, distance) {
+  const from = wheel.angle;
+  const duration = 3 * distance / speed; // ease-out bậc 3 có vận tốc đầu = 3 * quãng / thời gian
+  return animateRound(round, t => {
+    const p = Math.min(1, t / duration);
+    setWheelAngle(from + direction * distance * (1 - Math.pow(1 - p, 3)));
+    return p === 1;
+  });
+}
+
+async function spinWheel(power, direction) {
+  if (wheel.busy) return;
+  const round = ++roundId;
+  const statusEl = document.getElementById('wheel-status');
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) power = 0;
+  const speed = MIN_SPEED + power * (MAX_SPEED - MIN_SPEED);
+  setPower(power);
+  setWheelBusy(true);
+  statusEl.textContent = `Đang quay với ${Math.max(1, Math.round(power * 100))}% lực...`;
+
+  // Quay đều trong lúc chờ server trả kết quả
+  let result = null;
+  let error = null;
+  postGame('/api/lixi/wheel/spin').then(r => { result = r; }, e => { error = e; });
+  const from = wheel.angle;
+  const alive = await animateRound(round, t => {
+    setWheelAngle(from + direction * speed * t);
+    return result || error;
+  });
+  if (!alive) return;
+
+  if (error) {
+    if (!await decelerate(round, direction, speed, 360)) return;
+    await refreshConfig();
+    if (round !== roundId) return;
+    resetWheel();
+    statusEl.textContent = error.message;
+    return;
+  }
+
+  // Admin vừa đổi cấu hình: vẽ lại để kim chỉ đúng ô
+  if (JSON.stringify(result.segments) !== JSON.stringify(wheel.segments)) drawWheel(result.segments);
+
+  const step = 360 / result.segments.length;
+  const jitter = (Math.random() - 0.5) * 0.7 * step; // không dừng sát vạch
+  const targetAngle = -((result.index + 0.5) * step + jitter);
+  const mod = a => ((a % 360) + 360) % 360;
+  const toTarget = mod(direction * (targetAngle - wheel.angle));
+  const maxSeconds = Math.max(MIN_SPIN_SECONDS, state.config.wheel.max_spin_seconds);
+  const seconds = MIN_SPIN_SECONDS + power * (maxSeconds - MIN_SPIN_SECONDS);
+  const turns = Math.max(toTarget < 240 ? 1 : 0, Math.round((speed * seconds / 3 - toTarget) / 360));
+  if (!await decelerate(round, direction, speed, toTarget + turns * 360)) return;
+
+  statusEl.textContent = result.amount > 0 ? `Trúng ${formatMoney(result.amount)}!` : 'Hụt mất rồi!';
+  celebrate(result.amount);
+  await wait(1300);
+  if (round !== roundId) return;
+  showPrize(result.amount, '');
+}
+
+function initWheel() {
+  const disc = document.getElementById('wheel-disc');
+  const button = document.getElementById('btn-hold-spin');
+  const statusEl = document.getElementById('wheel-status');
+
+  // --- Vuốt / kéo trực tiếp vòng quay ---
+  const pointerAngle = e => {
+    const r = disc.parentElement.getBoundingClientRect();
+    return Math.atan2(e.clientY - r.top - r.height / 2, e.clientX - r.left - r.width / 2) * 180 / Math.PI;
+  };
+  disc.addEventListener('pointerdown', e => {
+    if (wheel.busy || wheel.drag || wheel.holdStart !== null || e.button !== 0) return;
+    getAudioContext();
+    disc.setPointerCapture(e.pointerId);
+    wheel.drag = { id: e.pointerId, last: pointerAngle(e), samples: [{ t: e.timeStamp, a: wheel.angle }] };
+  });
+  disc.addEventListener('pointermove', e => {
+    const drag = wheel.drag;
+    if (!drag || drag.id !== e.pointerId) return;
+    const current = pointerAngle(e);
+    const delta = ((current - drag.last + 540) % 360) - 180; // qua mốc ±180° không bị nhảy
+    drag.last = current;
+    setWheelAngle(wheel.angle + delta);
+    drag.samples.push({ t: e.timeStamp, a: wheel.angle });
+    while (drag.samples.length > 2 && e.timeStamp - drag.samples[0].t > 100) drag.samples.shift();
+  });
+  disc.addEventListener('pointerup', e => {
+    const drag = wheel.drag;
+    if (!drag || drag.id !== e.pointerId) return;
+    wheel.drag = null;
+    const first = drag.samples[0];
+    // Tính tới lúc nhấc tay: kéo rồi dừng lại mới thả thì không phải là vuốt
+    const elapsed = Math.max(e.timeStamp - first.t, 8) / 1000;
+    const velocity = (wheel.angle - first.a) / elapsed;
+    if (Math.abs(velocity) < MIN_SWIPE) {
+      statusEl.textContent = 'Nhẹ quá, vuốt mạnh hơn chút nữa nhé!';
+      return;
+    }
+    const power = Math.min(1, Math.max(0, (Math.abs(velocity) - MIN_SPEED) / (MAX_SPEED - MIN_SPEED)));
+    spinWheel(power, Math.sign(velocity));
+  });
+  disc.addEventListener('pointercancel', () => { wheel.drag = null; });
+
+  // --- Giữ nút để lấy lực ---
+  const holdPower = () =>
+    Math.min(1, (performance.now() - wheel.holdStart) / (state.config.wheel.hold_seconds * 1000));
+  const startHold = () => {
+    if (wheel.busy || wheel.drag || wheel.holdStart !== null) return;
+    getAudioContext();
+    wheel.holdStart = performance.now();
+    button.classList.add('is-holding');
+    const grow = () => {
+      if (wheel.holdStart === null) return;
+      const power = holdPower();
+      setPower(power);
+      statusEl.textContent = power === 1 ? 'Đầy lực rồi, thả ra thôi!' : `Đang lấy lực: ${Math.round(power * 100)}%`;
+      requestAnimationFrame(grow);
+    };
+    grow();
+  };
+  const endHold = spin => {
+    if (wheel.holdStart === null) {
+      button.classList.remove('is-holding');
+      return;
+    }
+    const power = holdPower();
+    wheel.holdStart = null;
+    button.classList.remove('is-holding');
+    if (spin) spinWheel(power, 1);
+    else resetWheel();
+  };
+  const isHoldKey = e => e.key === ' ' || e.key === 'Enter';
+  button.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    button.setPointerCapture(e.pointerId);
+    startHold();
+  });
+  button.addEventListener('pointerup', () => endHold(true));
+  button.addEventListener('pointercancel', () => endHold(false));
+  button.addEventListener('contextmenu', e => e.preventDefault());
+  button.addEventListener('keydown', e => {
+    if (!isHoldKey(e)) return;
+    e.preventDefault();
+    if (!e.repeat) startHold();
+  });
+  button.addEventListener('keyup', e => { if (isHoldKey(e)) { e.preventDefault(); endHold(true); } });
+  button.addEventListener('blur', () => endHold(false));
 }

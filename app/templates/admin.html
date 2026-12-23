@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <title>Cấu hình - Ai Được Lì Xì</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link
+    href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Nunito:wght@400;600;700;800;900&display=swap"
+    rel="stylesheet">
+  <link rel="stylesheet" href="{{ asset_url('css/style.css') }}">
+  <link rel="stylesheet" href="{{ asset_url('css/admin.css') }}">
+</head>
+
+<body>
+  <div class="app-wrapper admin-wrapper">
+    <header class="app-header">
+      <div class="brand-section">
+        <div class="brand-logo-icon">🧧</div>
+        <div>
+          <h1 class="brand-title">Cấu Hình Lì Xì</h1>
+          <div class="brand-sub">Trang quản trị</div>
+        </div>
+      </div>
+      <a class="btn-back-home admin-link" href="/">Mở trò chơi</a>
+    </header>
+
+    <form id="login-form" class="admin-card admin-login">
+      <label for="password">Mật khẩu admin</label>
+      <input type="password" id="password" autocomplete="current-password" required>
+      <button type="submit" class="admin-btn-primary">Đăng nhập</button>
+      <p class="admin-error" id="login-error" role="alert"></p>
+    </form>
+
+    <form id="config-form" hidden novalidate>
+      <section class="admin-card">
+        <div class="admin-card-head">
+          <h2>🧠 Quizz đố vui</h2>
+          <label class="admin-switch"><input type="checkbox" id="quiz-enabled"> Bật mode này</label>
+        </div>
+        <div class="admin-fields">
+          <label>Tiền khi trả lời đúng (đ)
+            <input type="number" id="quiz-correct" min="0" max="100000000" step="1000" inputmode="numeric">
+          </label>
+          <label>Tiền khi trả lời sai (đ)
+            <input type="number" id="quiz-wrong" min="0" max="100000000" step="1000" inputmode="numeric">
+          </label>
+        </div>
+        <label class="admin-switch"><input type="checkbox" id="quiz-auto-read"> Tự đọc to câu hỏi khi mở</label>
+      </section>
+
+      <section class="admin-card">
+        <div class="admin-card-head">
+          <h2>🧧 Chọn số</h2>
+          <label class="admin-switch"><input type="checkbox" id="number-enabled"> Bật mode này</label>
+        </div>
+        <table class="admin-table">
+          <thead>
+            <tr><th>Số tiền (đ)</th><th>Số bao</th><th id="number-extra-head"></th><th></th></tr>
+          </thead>
+          <tbody id="number-rows"></tbody>
+        </table>
+        <button type="button" class="admin-btn-add" id="number-add">+ Thêm mức tiền</button>
+        <p class="admin-summary" id="number-summary"></p>
+        <label class="admin-switch"><input type="checkbox" id="number-shuffle"> Xáo tiền ngẫu nhiên sau mỗi lượt</label>
+        <p class="admin-help">Tắt xáo thì tiền gắn cố định vào từng số theo thứ tự trong bảng.</p>
+      </section>
+
+      <section class="admin-card">
+        <div class="admin-card-head">
+          <h2>🎡 Vòng quay</h2>
+          <label class="admin-switch"><input type="checkbox" id="wheel-enabled"> Bật mode này</label>
+        </div>
+        <table class="admin-table">
+          <thead>
+            <tr><th>Số tiền (đ)</th><th>Trọng số</th><th>Tỉ lệ trúng</th><th></th></tr>
+          </thead>
+          <tbody id="wheel-rows"></tbody>
+        </table>
+        <button type="button" class="admin-btn-add" id="wheel-add">+ Thêm ô</button>
+        <p class="admin-summary" id="wheel-summary"></p>
+        <p class="admin-help">Ô 0đ hiện là "Hụt rồi". Trọng số 0 thì ô vẫn hiện nhưng không bao giờ trúng. Lực quay không ảnh hưởng tỉ lệ trúng.</p>
+        <div class="admin-fields">
+          <label>Giữ nút bao lâu thì đầy lực (giây)
+            <input type="number" id="wheel-hold" min="0.5" max="5" step="0.5" inputmode="decimal">
+          </label>
+          <label>Quay bao lâu khi lực tối đa (giây)
+            <input type="number" id="wheel-spin" min="3" max="15" step="0.5" inputmode="decimal">
+          </label>
+        </div>
+      </section>
+
+      <div class="admin-savebar">
+        <p id="save-status" role="status"></p>
+        <button type="button" class="btn-back-home" id="btn-defaults">Điền mặc định</button>
+        <button type="submit" class="admin-btn-primary" id="btn-save">Lưu cấu hình</button>
+      </div>
+    </form>
+  </div>
+  <script src="{{ asset_url('js/admin.js') }}"></script>
+</body>
+
+</html>

@@ -15,6 +15,9 @@ class Settings:
     GROQ_API_KEY_CHAT_BOT: str = os.getenv("GROQ_API_KEY_CHAT_BOT", "").strip()
     GROQ_MODEL: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
     
+    # Mật khẩu trang /admin (để trống = khoá trang admin)
+    ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "").strip()
+
     # Telegram Notifications
     CRON_SECRET: str = os.getenv("CRON_SECRET", "daily_notification").strip()
     NOTI_CHAT_ID: str = os.getenv("NOTI_CHAT_ID", "-1001505319885").strip()

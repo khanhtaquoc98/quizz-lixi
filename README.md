@@ -6,14 +6,19 @@
 
 ## 🌟 Tính Năng Chính
 
-1. **Đúng 3 màn hình tinh gọn:**
+0. **Chọn mode chơi ở màn hình đầu:**
+   - **Quizz đố vui:** chọn tuổi, trả lời câu hỏi, nhận lì xì.
+   - **Chọn số:** mỗi số giấu một số tiền, chọn một số (hoặc bấm "Chọn giúp tôi") để mở.
+   - **Vòng quay:** điện thoại thì vuốt vòng quay, máy tính thì giữ nút lấy lực rồi thả. Lực chỉ đổi tốc độ và thời gian quay, kết quả do server chọn theo tỉ lệ.
+
+1. **Mode Quizz gồm 3 màn hình:**
    - **Màn hình 1 (Chọn tuổi):** Hiển thị danh sách từng độ tuổi riêng biệt: **U3, 4 Tuổi -> 17 Tuổi, 18+, 30+, 40+, 50+, 60+** với biểu tượng đáng yêu, màu sắc kẹo ngọt. **Chủ đề hoàn toàn tự do** (AI tự động đổi chủ đề liên tục không lặp lại).
    - **Màn hình 2 (Quizz):** Câu hỏi trắc nghiệm cùng **4 đáp án A, B, C, D** to rõ, dễ bấm, hỗ trợ cả phím tắt bàn phím (`A`, `B`, `C`, `D`).
    - **Màn hình 3 (Chúc mừng):** Hiệu ứng mở bao lì xì may mắn & pháo hoa confetti rực rỡ kèm nút bấm **"Quay Lại Chọn Tuổi"**.
 
 2. **Cơ chế tiền Lì Xì:**
-   - 🎯 **Trả lời ĐÚNG:** Nhận ngay **50.000 VNĐ (50k)**.
-   - 🌸 **Trả lời SAI:** Nhận lì xì an ủi **5.000 VNĐ (5k)**.
+   - 🎯 **Trả lời ĐÚNG:** Mặc định **50.000 VNĐ (50k)**, chỉnh được ở `/admin`.
+   - 🌸 **Trả lời SAI:** Mặc định **5.000 VNĐ (5k)**, chỉnh được ở `/admin`.
    - Số tiền lì xì tích lũy hiển thị liên tục ở góc trên giao diện.
 
 3. **Thiết kế & Hiệu ứng:**
@@ -84,9 +89,23 @@ HOST=0.0.0.0
 
 ---
 
+## ⚙️ Trang Admin (`/admin`)
+
+Đặt `ADMIN_PASSWORD` trong biến môi trường rồi mở `/admin` để bật/tắt và cấu hình từng mode. Chưa đặt mật khẩu thì trang admin bị khoá.
+
+Cấu hình lưu ở Redis nếu có (`QUIZZ_REDIS_URL` / `REDIS_URL`, hoặc `UPSTASH_REDIS_REST_URL` + token), không thì lưu vào `game_config.json` khi chạy local. **Trên Vercel bắt buộc có Redis.**
+
+`static/` ở thư mục gốc là bản sao của `app/static/` cho Vercel, sửa xong nhớ chép lại: `cp -R app/static/. static/`
+
+---
+
 ## 📱 Các API Chính
 
 - `GET /`: Mở giao diện web app (3 màn hình).
 - `GET /api/ages`: Lấy danh sách độ tuổi (3 đến 22+).
 - `POST /api/quiz/generate`: Tạo câu hỏi cho độ tuổi (Body: `{"age": 4}`).
 - `POST /api/quiz/submit`: Kiểm tra đáp án và nhận tiền lì xì (Body: `{"question_id": "...", "age": 4, "selected_option": "A", "correct_answer": "A"}`).
+- `GET /api/lixi/config`: Cấu hình công khai của các mode (không lộ tỉ lệ trúng).
+- `POST /api/lixi/number/pick`: Mở một số (Body: `{"number": 7}`).
+- `POST /api/lixi/wheel/spin`: Lấy kết quả vòng quay.
+- `GET|PUT /api/admin/config`: Đọc/ghi cấu hình (header `X-Admin-Password`).

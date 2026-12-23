@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Ai Được Lì Xì</title>
   <meta name="description"
-    content="Ai Được Lì Xì - Game đố vui trí tuệ AI theo từng độ tuổi từ 3 tuổi đến Đại học, nhận lì xì 50k may mắn!">
+    content="Ai Được Lì Xì - Đố vui trí tuệ AI theo độ tuổi, chọn số nhận lì xì và vòng quay may mắn!">
 
   <!-- Google Fonts: Baloo 2 & Nunito (100% Vietnamese support, playful & rounded) -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -16,7 +16,7 @@
     rel="stylesheet">
 
   <!-- Custom Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="stylesheet" href="{{ asset_url('css/style.css') }}">
   {% if inline_css %}
   <style id="inline-theme-styles">
 {{ inline_css | safe }}
@@ -48,11 +48,11 @@
   <div class="app-wrapper">
     <!-- Top Navigation Header -->
     <header class="app-header">
-      <div class="brand-section" onclick="returnToAgeScreen()" role="button" tabindex="0" title="Về trang chọn tuổi">
+      <div class="brand-section" onclick="returnToModeScreen()" role="button" tabindex="0" title="Về trang chọn trò chơi">
         <div class="brand-logo-icon">🧧</div>
         <div>
           <h1 class="brand-title">Ai Được Lì Xì</h1>
-          <div class="brand-sub">Đố Vui Trí Tuệ AI Theo Đúng Tuổi</div>
+          <div class="brand-sub">Đố Vui • Chọn Số • Vòng Quay</div>
         </div>
       </div>
 
@@ -65,9 +65,78 @@
     </header>
 
     <!-- ============================================================
+         MÀN HÌNH CHỌN MODE (SCREEN-MODE)
+    ============================================================ -->
+    <section id="screen-mode" class="screen-container active">
+      <div class="age-hero-banner">
+        <h2 class="age-hero-title">Hôm Nay Nhận <span>Lì Xì</span> Kiểu Gì?</h2>
+      </div>
+      <div class="mode-grid">
+        <button type="button" class="mode-card" data-mode="quiz" style="--card-color: #0ea5e9;"
+          onclick="openMode('quiz')" {% if not game_config.quiz.enabled %}hidden{% endif %}>
+          <span class="mode-icon" aria-hidden="true">🧠</span>
+          <span class="mode-text">
+            <span class="mode-name">Quizz Đố Vui</span>
+            <span class="mode-desc">Trả lời câu đố theo tuổi, đúng thì nhận lì xì to</span>
+          </span>
+        </button>
+        <button type="button" class="mode-card" data-mode="number" style="--card-color: #ef4444;"
+          onclick="openMode('number')" {% if not game_config.number.enabled %}hidden{% endif %}>
+          <span class="mode-icon" aria-hidden="true">🧧</span>
+          <span class="mode-text">
+            <span class="mode-name">Chọn Số Lì Xì</span>
+            <span class="mode-desc">Mỗi số giấu một số tiền, chọn một số để mở</span>
+          </span>
+        </button>
+        <button type="button" class="mode-card" data-mode="wheel" style="--card-color: #f59e0b;"
+          onclick="openMode('wheel')" {% if not game_config.wheel.enabled %}hidden{% endif %}>
+          <span class="mode-icon" aria-hidden="true">🎡</span>
+          <span class="mode-text">
+            <span class="mode-name">Vòng Quay May Mắn</span>
+            <span class="mode-desc">Quay mạnh hay nhẹ là do tay bạn</span>
+          </span>
+        </button>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         MODE CHỌN SỐ (SCREEN-NUMBER)
+    ============================================================ -->
+    <section id="screen-number" class="screen-container">
+      <div class="game-header-bar">
+        <button class="btn-back-home" onclick="returnToModeScreen()">⬅ Đổi trò chơi</button>
+        <button class="btn-read-quiz" id="btn-random-number" onclick="pickRandomNumber()">🎲 Chọn giúp tôi</button>
+      </div>
+      <h2 class="game-title">Chọn Một Con Số</h2>
+      <p class="game-status" id="number-status" aria-live="polite"></p>
+      <div class="number-grid" id="number-grid"></div>
+    </section>
+
+    <!-- ============================================================
+         MODE VÒNG QUAY (SCREEN-WHEEL)
+    ============================================================ -->
+    <section id="screen-wheel" class="screen-container">
+      <div class="game-header-bar">
+        <button class="btn-back-home" onclick="returnToModeScreen()">⬅ Đổi trò chơi</button>
+      </div>
+      <h2 class="game-title">Vòng Quay May Mắn</h2>
+      <p class="game-status" id="wheel-status" aria-live="polite"></p>
+      <div class="wheel-stage">
+        <div class="wheel-pointer" id="wheel-pointer" aria-hidden="true"></div>
+        <div class="wheel-disc" id="wheel-disc"></div>
+        <div class="wheel-hub" aria-hidden="true">🧧</div>
+      </div>
+      <div class="power-meter" aria-hidden="true">
+        <div class="power-fill" id="power-fill"></div>
+      </div>
+      <button type="button" class="btn-hold-spin" id="btn-hold-spin">Giữ để lấy lực, thả để quay</button>
+    </section>
+
+    <!-- ============================================================
          MÀN HÌNH 1: MÀN HÌNH CHỌN ĐÚNG TUỔI (SCREEN-AGE)
     ============================================================ -->
-    <section id="screen-age" class="screen-container active">
+    <section id="screen-age" class="screen-container">
+      <button class="btn-back-home" onclick="returnToModeScreen()">⬅ Đổi trò chơi</button>
       <div class="age-hero-banner">
         <h2 class="age-hero-title">
           Bạn Bao Nhiêu <span>Tuổi</span> Rồi Nhỉ?
@@ -148,16 +217,17 @@
         </div>
 
         <!-- Button to return to Age Screen -->
-        <button class="btn-return-age-screen" onclick="returnToAgeScreen()">
+        <button class="btn-return-age-screen" id="btn-play-again" onclick="playAgain()">
           Quay Lại Chọn Tuổi ↩
         </button>
+        <button class="btn-change-mode" onclick="returnToModeScreen()">Đổi trò chơi khác</button>
       </div>
     </section>
 
     <!-- Footer -->
     <footer class="app-footer">
-      <p>🧧 <strong>Ai Được Lì Xì</strong> • Đố Vui Trí Tuệ Theo Tuổi</p>
-      <p style="margin-top: 4px; font-size: 0.75rem;">Trò chơi đố vui trí tuệ dân gian & hiện đại</p>
+      <p>🧧 <strong>Ai Được Lì Xì</strong> • Đố Vui, Chọn Số, Vòng Quay</p>
+      <p style="margin-top: 4px; font-size: 0.75rem;">Trò chơi nhận lì xì vui cho cả nhà</p>
     </footer>
   </div>
 
@@ -169,7 +239,8 @@
   </div>
 
   <!-- Client Script -->
-  <script src="/static/js/app.js"></script>
+  <script>window.LIXI_CONFIG = {{ game_config | tojson }};</script>
+  <script src="{{ asset_url('js/app.js') }}"></script>
   {% if inline_js %}
   <script id="inline-app-script">
 {{ inline_js | safe }}

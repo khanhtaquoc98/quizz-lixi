@@ -681,6 +681,328 @@ body {
 }
 
 /* ============================================================
+   MÀN HÌNH CHỌN MODE (SCREEN-MODE)
+============================================================ */
+[hidden] {
+  display: none !important;
+}
+
+.age-hero-title,
+.game-title,
+.game-status {
+  text-wrap: balance;
+}
+
+.mode-grid {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+}
+
+.mode-card {
+  background: var(--bg-card);
+  border: 2.5px solid var(--card-color);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05), 0 5px 0 var(--card-color);
+  padding: 30px 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  text-align: center;
+  font-family: inherit;
+  color: var(--text-dark);
+  cursor: pointer;
+  transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.2s;
+}
+
+.mode-card:hover {
+  transform: translateY(-5px);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.09), 0 7px 0 var(--card-color);
+}
+
+.mode-card:active {
+  transform: translateY(3px);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05), 0 1px 0 var(--card-color);
+}
+
+.mode-icon {
+  font-size: 64px;
+  line-height: 1.1;
+}
+
+.mode-name {
+  display: block;
+  font-family: var(--font-display);
+  font-size: 1.5rem;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.mode-desc {
+  display: block;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+button:focus-visible {
+  outline: 3px solid var(--primary-blue);
+  outline-offset: 3px;
+}
+
+.game-header-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.game-title {
+  font-family: var(--font-display);
+  font-size: 2rem;
+  font-weight: 800;
+  line-height: 1.25;
+  text-align: center;
+}
+
+.game-status {
+  text-align: center;
+  font-weight: 700;
+  color: var(--text-muted);
+  min-height: 1.5em;
+  margin-bottom: 20px;
+}
+
+.btn-change-mode {
+  display: block;
+  margin: 16px auto 0;
+  padding: 8px 16px;
+  background: none;
+  border: none;
+  font-family: inherit;
+  font-size: 1rem;
+  font-weight: 800;
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
+/* ============================================================
+   MODE CHỌN SỐ (SCREEN-NUMBER)
+============================================================ */
+.number-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
+  gap: 14px;
+  max-width: 760px;
+  margin: 0 auto;
+}
+
+.number-card {
+  position: relative;
+  aspect-ratio: 3 / 4;
+  border: 2.5px solid #fbbf24;
+  border-radius: 14px;
+  /* Nắp bao lì xì */
+  background: radial-gradient(ellipse 75% 34% at 50% 0, #b91c1c 98%, transparent 100%), #dc2626;
+  color: #fde68a;
+  font-family: var(--font-display);
+  font-size: 2.1rem;
+  font-weight: 800;
+  line-height: 1.2;
+  padding: 26% 2px 0;
+  cursor: pointer;
+  box-shadow: 0 4px 0 #991b1b;
+  transition: transform 0.18s ease, background 0.25s, opacity 0.25s;
+}
+
+.number-card:hover:not(:disabled),
+.number-card.is-hover {
+  transform: translateY(-5px) scale(1.04);
+}
+
+.number-card.is-hover {
+  box-shadow: 0 0 0 5px #fbbf24;
+}
+
+.number-card:disabled {
+  cursor: default;
+}
+
+.number-card.is-picked {
+  z-index: 1;
+  box-shadow: 0 0 0 5px #fbbf24;
+  animation: cardWiggle 0.3s infinite ease-in-out;
+}
+
+.number-card.is-open {
+  background: #fffbeb;
+  color: #b45309;
+  font-size: 1.2rem;
+  padding: 0 2px;
+  box-shadow: none;
+  opacity: 0.6;
+  animation: none;
+}
+
+.number-card.is-open small {
+  display: block;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.number-card.is-open.is-picked {
+  opacity: 1;
+  color: #b91c1c;
+  font-size: 1.45rem;
+  transform: scale(1.1);
+  box-shadow: 0 0 0 5px #fbbf24, var(--shadow-lg);
+}
+
+@keyframes cardWiggle {
+  0%, 100% { transform: rotate(-4deg) scale(1.06); }
+  50% { transform: rotate(4deg) scale(1.06); }
+}
+
+/* ============================================================
+   MODE VÒNG QUAY (SCREEN-WHEEL)
+============================================================ */
+.wheel-stage {
+  position: relative;
+  width: min(100%, 440px, 62vh);
+  min-width: 260px;
+  aspect-ratio: 1;
+  margin: 0 auto 24px;
+  border-radius: 50%;
+  border: 10px solid #b91c1c;
+  box-shadow: 0 0 0 4px #fbbf24, var(--shadow-lg);
+}
+
+.wheel-disc {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  touch-action: none; /* vuốt để quay chứ không cuộn trang */
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  will-change: transform;
+}
+
+.wheel-disc:active { cursor: grabbing; }
+.wheel-disc.is-busy { cursor: default; }
+
+.wheel-disc svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.wheel-disc text {
+  font-family: var(--font-display);
+  font-weight: 800;
+}
+
+.wheel-pointer {
+  position: absolute;
+  z-index: 2;
+  top: -24px;
+  left: calc(50% - 17px);
+  width: 34px;
+  height: 44px;
+  background: #fbbf24;
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+  transform-origin: 50% 0;
+  pointer-events: none;
+}
+
+.wheel-hub {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 19%;
+  height: 19%;
+  border-radius: 50%;
+  background: #fffbeb;
+  border: 4px solid #fbbf24;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.7rem;
+  pointer-events: none;
+}
+
+.power-meter {
+  width: min(100%, 340px);
+  height: 16px;
+  margin: 0 auto 16px;
+  border-radius: var(--radius-full);
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.power-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #10b981, #f59e0b 55%, #ef4444);
+  transform: scaleX(0);
+  transform-origin: left;
+}
+
+.btn-hold-spin {
+  display: none; /* điện thoại: vuốt trực tiếp vòng quay */
+  margin: 0 auto;
+  width: min(100%, 340px);
+  padding: 16px 20px;
+  border: none;
+  border-radius: var(--radius-full);
+  background: #dc2626;
+  color: #ffffff;
+  font-family: var(--font-display);
+  font-size: 1.2rem;
+  font-weight: 800;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  box-shadow: 0 5px 0 #991b1b;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-hold-spin { display: block; }
+}
+
+.btn-hold-spin.is-holding {
+  transform: translateY(4px);
+  box-shadow: 0 1px 0 #991b1b;
+}
+
+.btn-hold-spin:disabled,
+.btn-read-quiz:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 560px) {
+  .mode-card {
+    flex-direction: row;
+    text-align: left;
+    padding: 18px;
+  }
+  .mode-icon { font-size: 48px; }
+  .mode-name { font-size: 1.3rem; }
+  .game-title { font-size: 1.6rem; }
+  .number-grid { gap: 12px; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .number-card.is-picked { animation: none; }
+}
+
+/* ============================================================
    LOADING OVERLAY
 ============================================================ */
 .loading-overlay {
